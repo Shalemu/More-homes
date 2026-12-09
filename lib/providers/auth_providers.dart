@@ -1,101 +1,63 @@
-import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
-import 'package:morehomesapp/models/user_model.dart';
-import 'package:morehomesapp/services/auth_services.dart';
+import 'package:flutter/material.dart';
+
+import '../core/network/api_client.dart';
+import '../core/network/api_result.dart';
+import '../core/session/session_storage.dart';
+import '../models/user_model.dart';
+import '../services/auth_services.dart';
 
 class AuthProvider with ChangeNotifier {
-  UserModel? _user;
-  String? _accessToken;
-  int? _tokenExpiry;
+  final AuthService _service = AuthService();
 
+  UserModel? _user;
+  bool _hasSession = false;
   bool _isLoading = false;
 
-  
   UserModel? get user => _user;
-  String? get accessToken => _accessToken;
   bool get isLoading => _isLoading;
+  bool get isAuthenticated => _hasSession && _user != null;
 
-  bool get isAuthenticated =>
-      _accessToken != null &&
-      _accessToken!.isNotEmpty &&
-      _isTokenValid();
-
- 
-  bool _isTokenValid() {
-    if (_tokenExpiry == null) return false;
-    return DateTime.now().millisecondsSinceEpoch < _tokenExpiry!;
-  }
-
-  
-  Future<void> login(
-    UserModel user,
-    String access,
-    String refresh, {
-    int? expiresInSeconds,
-  }) async {
-    _setLoading(true);
-
-    _user = user;
-    _accessToken = access;
-
-  
-    _tokenExpiry = DateTime.now()
-        .add(Duration(seconds: expiresInSeconds ?? 86400))
-        .millisecondsSinceEpoch;
-
-    final prefs = await SharedPreferences.getInstance();
-
-    await prefs.setString('user', json.encode(user.toJson()));
-    await prefs.setString('access', access);
-    await prefs.setString('refresh', refresh);
-    await prefs.setInt('expiry', _tokenExpiry!);
-
-    _setLoading(false);
-  }
-
- 
+  /// Restores the session saved on the device (tokens in secure storage).
   Future<void> loadUserFromPrefs() async {
-    _setLoading(true);
+    await SessionStorage.migrateLegacy();
+    final refresh = await SessionStorage.refreshToken();
+    final user = await SessionStorage.loadUser();
+    _hasSession = refresh != null && refresh.isNotEmpty && user != null;
+    _user = _hasSession ? UserModel.fromJson(user!) : null;
+    notifyListeners();
+  }
 
-    final prefs = await SharedPreferences.getInstance();
-
-    final userData = prefs.getString('user');
-    final access = prefs.getString('access');
-    prefs.getString('refresh');
-    final expiry = prefs.getInt('expiry');
-
-    if (userData != null && access != null && expiry != null) {
-      _user = UserModel.fromJson(json.decode(userData));
-      _accessToken = access;
-      _tokenExpiry = expiry;
+  /// Refreshes the profile from the server (permissions may have changed).
+  /// Returns false when the session is no longer valid.
+  Future<bool> refreshProfile() async {
+    if (!_hasSession) return false;
+    final result = await _service.me();
+    if (result.success && result.dataMap != null) {
+      await _setUser(UserModel.fromJson(result.dataMap!));
+      return true;
     }
-
-    _setLoading(false);
-  }
-
-
- Future<bool> checkAuthStatus() async {
-  if (!_isTokenValid()) {
-    await logout();
-    return false;
-  }
-
-  return true;
-}
-
-  void validateSessionOrLogout() {
-    if (!_isTokenValid()) {
-      logout();
+    if (result.statusCode == 401) {
+      await clearSession();
+      return false;
     }
+    return true; // offline: keep the cached session
   }
 
+  /// Saves tokens + user from a successful login / OTP verification response.
+  Future<void> startSession(ApiResult result) async {
+    final json = result.json;
+    await SessionStorage.saveTokens(
+      access: json['access'].toString(),
+      refresh: json['refresh'].toString(),
+      expiresInSeconds: json['access_expires_in'] as int?,
+    );
+    _hasSession = true;
+    await _setUser(UserModel.fromJson(result.dataMap ?? const {}));
+  }
 
-  /// Sends the updated profile (and optional base64 profile picture) to the
-  /// backend, then persists the returned user locally on success.
-  Future<Map<String, dynamic>> updateProfile({
+  Future<ApiResult> updateProfile({
     required String firstName,
     required String lastName,
     required String phone,
@@ -103,19 +65,8 @@ class AuthProvider with ChangeNotifier {
     String? location,
     File? profileImage,
   }) async {
-    if (_accessToken == null || !_isTokenValid()) {
-      await logout();
-      return {
-        'success': false,
-        'message': 'Session expired. Please login again.',
-      };
-    }
-
     _setLoading(true);
-
-    final authService = AuthService();
-    final response = await authService.updateProfile(
-      token: _accessToken!,
+    final result = await _service.updateProfile(
       firstName: firstName,
       lastName: lastName,
       phone: phone,
@@ -123,67 +74,58 @@ class AuthProvider with ChangeNotifier {
       location: location ?? _user?.location,
       profileImage: profileImage,
     );
-
-    if (response.statusCode == 200 && response.data != null) {
-      _user = response.data;
-
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('user', json.encode(_user!.toJson()));
+    if (result.success && result.dataMap != null) {
+      await _setUser(UserModel.fromJson(result.dataMap!));
     }
-
     _setLoading(false);
-
-    return {
-      'success': response.statusCode == 200,
-      'message': response.detail,
-    };
+    return result;
   }
 
- 
-  Future<Map<String, dynamic>> changePassword({
+  Future<ApiResult> changePassword({
     required String oldPassword,
     required String newPassword,
     required String confirmPassword,
-  }) async {
-    if (_accessToken == null || !_isTokenValid()) {
-      await logout();
-      return {
-        'success': false,
-        'message': 'Session expired. Please login again.',
-      };
-    }
+  }) =>
+      _service.changePassword(oldPassword: oldPassword, newPassword: newPassword, confirmPassword: confirmPassword);
 
-    final authService = AuthService();
-
-    final response = await authService.changePassword(
-      token: _accessToken!,
-      oldPassword: oldPassword,
-      newPassword: newPassword,
-      confirmPassword: confirmPassword,
-    );
-
-    return {
-      'success': response.statusCode == 200,
-      'message': response.detail,
-    };
+  Future<ApiResult> deleteAccount(String username) async {
+    final result = await _service.deleteAccount(username);
+    if (result.success) await clearSession();
+    return result;
   }
 
- 
+  /// Logs out on the server (blacklists the refresh token) and locally.
   Future<void> logout() async {
-    final prefs = await SharedPreferences.getInstance();
+    final refresh = await SessionStorage.refreshToken();
+    if (refresh != null) {
+      // Fire and forget: logging out must work offline too.
+      _service.logout(refresh);
+    }
+    await clearSession();
+  }
 
-    await prefs.clear(); 
-
+  Future<void> clearSession() async {
+    await SessionStorage.clear();
     _user = null;
-    _accessToken = null;
-    _tokenExpiry = null;
-
+    _hasSession = false;
     notifyListeners();
   }
 
+  Future<void> _setUser(UserModel user) async {
+    _user = user;
+    await SessionStorage.saveUser(user.toJson());
+    notifyListeners();
+  }
 
   void _setLoading(bool value) {
     _isLoading = value;
     notifyListeners();
+  }
+
+  /// Wire the API client so an expired session logs the user out.
+  void attachTo(ApiClient client) {
+    client.onSessionExpired = () {
+      if (_hasSession) clearSession();
+    };
   }
 }

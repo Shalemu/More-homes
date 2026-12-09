@@ -1,214 +1,172 @@
 import 'dart:convert';
-import 'dart:io';
+
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
-import '../config/backend_apis.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../core/network/api_result.dart';
+import '../core/network/paged_list.dart';
+import '../models/banner_model.dart';
 import '../models/property_model.dart';
+import '../services/property_services.dart';
+
+class OwnerSummary {
+  final int total;
+  final int booked;
+  final int available;
+  final int views;
+
+  const OwnerSummary({this.total = 0, this.booked = 0, this.available = 0, this.views = 0});
+
+  factory OwnerSummary.fromJson(Map<String, dynamic>? json) => OwnerSummary(
+        total: json?['total'] ?? 0,
+        booked: json?['booked'] ?? 0,
+        available: json?['available'] ?? 0,
+        views: json?['views'] ?? 0,
+      );
+}
 
 class PropertyProvider with ChangeNotifier {
-  List<PropertyModel> _properties = [];
-  List<PropertyModel> _favorites = [];
-  bool _isLoading = false;
+  PropertyProvider() {
+    explore = PagedList((page) => _service.fetchProperties(page: page, filter: _filter), notify: notifyListeners);
+    mine = PagedList((page) => _service.fetchMyProperties(page: page, status: _myStatus), notify: notifyListeners);
+    _loadFavorites();
+  }
 
-  List<PropertyModel> get properties => _properties;
-  List<PropertyModel> get favorites => _favorites;
-  bool get isLoading => _isLoading;
+  final PropertyService _service = PropertyService();
+
+  // ------------------------------------------------------------ explore
+  late final PagedList<PropertyModel> explore;
+  PropertyFilter _filter = const PropertyFilter();
+  PropertyFilter get filter => _filter;
+
+  List<BannerModel> banners = [];
+
+  /// Kept for older widgets reading `properties`.
+  List<PropertyModel> get properties => explore.items;
+  bool get isLoading => explore.isLoading;
+
+  Future<void> loadExplore() async {
+    await Future.wait([explore.refresh(), _loadBanners()]);
+  }
+
+  Future<void> applyFilter(PropertyFilter filter) async {
+    _filter = filter;
+    await explore.refresh();
+  }
+
+  Future<void> _loadBanners() async {
+    banners = await _service.fetchBanners();
+    notifyListeners();
+  }
+
+  // ------------------------------------------------------------ my listings
+  late final PagedList<PropertyModel> mine;
+  OwnerSummary summary = const OwnerSummary();
+  String? _myStatus; // null | booked | available
+  String? get myStatus => _myStatus;
+
+  Future<void> loadMine({String? status, bool keepStatus = true}) async {
+    if (!keepStatus) _myStatus = status;
+    await mine.refresh();
+    final json = mine.lastResult?.json;
+    if (json != null && json['summary'] is Map<String, dynamic>) {
+      summary = OwnerSummary.fromJson(json['summary']);
+      notifyListeners();
+    }
+  }
+
+  Future<ApiResult> createProperty(PropertyForm form) async {
+    final result = await _service.create(form);
+    if (result.success) {
+      loadMine();
+      explore.refresh();
+    }
+    return result;
+  }
+
+  Future<ApiResult> updateProperty(String uuid, PropertyForm form) async {
+    final result = await _service.update(uuid, form);
+    if (result.success && result.dataMap != null) {
+      final updated = PropertyModel.fromJson(result.dataMap!);
+      mine.update((p) => p.uuid == uuid, (_) => updated);
+      explore.update((p) => p.uuid == uuid, (_) => updated);
+    }
+    return result;
+  }
+
+  Future<ApiResult> deleteProperty(String uuid) async {
+    final result = await _service.delete(uuid);
+    if (result.success) {
+      mine.remove((p) => p.uuid == uuid);
+      explore.remove((p) => p.uuid == uuid);
+      _favorites.removeWhere((p) => p.uuid == uuid);
+      _saveFavorites();
+      loadMine();
+    }
+    return result;
+  }
+
+  Future<ApiResult> toggleBooked(PropertyModel property) async {
+    final result = await _service.toggleBooked(property.uuid);
+    if (result.success) {
+      final booked = result.dataMap?['is_booked'] ?? !property.isBooked;
+      mine.update((p) => p.uuid == property.uuid, (p) => p.copyWith(isBooked: booked));
+      explore.update((p) => p.uuid == property.uuid, (p) => p.copyWith(isBooked: booked));
+      summary = OwnerSummary(
+        total: summary.total,
+        booked: summary.booked + (booked ? 1 : -1),
+        available: summary.available + (booked ? -1 : 1),
+        views: summary.views,
+      );
+      notifyListeners();
+    }
+    return result;
+  }
+
+  Future<PropertyModel?> fetchDetail(String uuid) => _service.fetchDetail(uuid);
+
+  Future<List<String>> fetchFacilities() => _service.fetchFacilities();
+
+  // ------------------------------------------------------------ favourites
+  static const _favKey = 'favorite_properties';
+  List<PropertyModel> _favorites = [];
+  List<PropertyModel> get favorites => List.unmodifiable(_favorites);
+
+  bool isFavorite(PropertyModel property) => _favorites.any((p) => p.uuid == property.uuid);
 
   void toggleFavorite(PropertyModel property) {
-    if (_favorites.contains(property)) {
-      _favorites.remove(property);
+    if (isFavorite(property)) {
+      _favorites.removeWhere((p) => p.uuid == property.uuid);
     } else {
-      _favorites.add(property);
+      _favorites.insert(0, property);
     }
     notifyListeners();
+    _saveFavorites();
   }
 
-  bool isFavorite(PropertyModel property) => _favorites.contains(property);
+  Future<void> _loadFavorites() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_favKey);
+    if (raw == null) return;
+    try {
+      _favorites = (jsonDecode(raw) as List).whereType<Map<String, dynamic>>().map(PropertyModel.fromJson).toList();
+      notifyListeners();
+    } catch (_) {
+      await prefs.remove(_favKey);
+    }
+  }
 
-  void _setLoading(bool value) {
-    _isLoading = value;
+  Future<void> _saveFavorites() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_favKey, jsonEncode(_favorites.map((p) => p.toJson()).toList()));
+  }
+
+  /// Called on logout.
+  void clear() {
+    explore.reset();
+    mine.reset();
+    summary = const OwnerSummary();
+    _filter = const PropertyFilter();
     notifyListeners();
-  }
-
-  // Fetch all public properties
-Future<void> fetchProperties(String token) async {
-  _setLoading(true);
-  try {
-    final response = await http.get(
-      Uri.parse(ApiConstants.getProperties),
-      headers: {
-        'Authorization': 'Bearer $token',
-        'Content-Type': 'application/json',
-      },
-    );
-
-    if (response.statusCode == 200) {
-      final Map<String, dynamic> jsonResponse = json.decode(response.body);
-      final List<dynamic> data = jsonResponse['data'] ?? [];
-      _properties = data.map((e) => PropertyModel.fromJson(e)).toList();
-    } 
-    else if (response.statusCode == 401) {
-      throw Exception("unauthorized");
-    } 
-    else {
-      _properties = [];
-      debugPrint('Failed: ${response.body}');
-    }
-  } catch (e) {
-    _properties = [];
-    rethrow; 
-  }
-
-  _setLoading(false);
-}
-
-  /// Fetch properties uploaded by logged-in user
-  Future<void> fetchUploaderProperties(String token) async {
-    _setLoading(true);
-    try {
-      final response = await http.get(
-        Uri.parse(ApiConstants.getUploaderProperties),
-        headers: {
-          'Authorization': 'Bearer $token',
-          'Content-Type': 'application/json',
-        },
-      );
-
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> jsonResponse = json.decode(response.body);
-        final List<dynamic> data = jsonResponse['data'] ?? [];
-        _properties = data.map((e) => PropertyModel.fromJson(e)).toList();
-      } else {
-        _properties = [];
-        debugPrint('Failed to fetch uploader properties: ${response.body}');
-      }
-    } catch (e) {
-      debugPrint('Error fetching uploader properties: $e');
-      _properties = [];
-    }
-    _setLoading(false);
-  }
-
-  /// Upload new property
-  Future<bool> postProperty(Map<String, dynamic> propertyData, String token) async {
-    try {
-      final response = await http.post(
-        Uri.parse(ApiConstants.uploaderProperties),
-        headers: {
-          'Authorization': 'Bearer $token',
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode(propertyData),
-      );
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        await fetchUploaderProperties(token); // Refresh list after posting
-        return true;
-      } else {
-        debugPrint('Failed to post property: ${response.body}');
-        return false;
-      }
-    } catch (e) {
-      debugPrint('Error posting property: $e');
-      return false;
-    }
-  }
-
-Future<bool> updateProperty({
-  required String token,
-  required PropertyModel property,
-  required List<File> newImages,
-  required List<String> existingImages, // URLs of existing images
-}) async {
-  final url = Uri.parse(
-      ApiConstants.updateProperty.replaceFirst("{uuid}", property.uuid));
-
-  try {
-    List<Map<String, dynamic>> imagesPayload = [];
-
-    // Convert existing images to Base64
-    for (var imageUrl in existingImages) {
-      try {
-        final uri = Uri.parse(imageUrl);
-        final response = await http.get(uri);
-        if (response.statusCode == 200) {
-          final base64Str = base64Encode(response.bodyBytes);
-          imagesPayload.add({"image": base64Str});
-          debugPrint("Existing image converted to Base64: $imageUrl");
-        } else {
-          debugPrint("Failed to fetch existing image: $imageUrl, status: ${response.statusCode}");
-        }
-      } catch (e) {
-        debugPrint("Error converting existing image $imageUrl: $e");
-      }
-    }
-
-    // Convert new images to Base64
-    for (var img in newImages) {
-      final bytes = await img.readAsBytes();
-      final base64Str = base64Encode(bytes);
-      imagesPayload.add({"image": base64Str});
-      debugPrint("New image converted to Base64: ${img.path}");
-    }
-
-    // Prepare final JSON
-    final jsonData = property.toJson(forUpload: true);
-    jsonData.remove("uuid"); // backend does not need uuid in body
-    jsonData["images"] = imagesPayload;
-
-    debugPrint("FINAL JSON to send: ${jsonEncode(jsonData)}");
-
-    // Send PUT request
-    final response = await http.put(
-      url,
-      headers: {
-        "Authorization": "Bearer $token",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-      },
-      body: jsonEncode(jsonData),
-    );
-
-    debugPrint("Update status: ${response.statusCode}");
-    debugPrint("Update response: ${response.body}");
-
-    if (response.statusCode == 200) {
-      await fetchUploaderProperties(token);
-      return true;
-    }
-  } catch (e) {
-    debugPrint("Error updating property: $e");
-  }
-
-  return false;
-}
-
-
-
-
-  /// Delete property by UUID
-  Future<bool> deleteProperty(String token, String uuid) async {
-    try {
-      final url = '${ApiConstants.uploaderProperties}$uuid/'; // delete endpoint
-      final response = await http.delete(
-        Uri.parse(url),
-        headers: {
-          'Authorization': 'Bearer $token',
-          'Content-Type': 'application/json',
-        },
-      );
-
-      if (response.statusCode == 200 || response.statusCode == 204) {
-        _properties.removeWhere((p) => p.uuid == uuid);
-        notifyListeners();
-        return true;
-      } else {
-        debugPrint('Failed to delete property: ${response.body}');
-        return false;
-      }
-    } catch (e) {
-      debugPrint('Error deleting property: $e');
-      return false;
-    }
   }
 }

@@ -219,7 +219,7 @@ class _MapPickerScreenState extends State<MapPickerScreen> {
                 boxShadow: [
                   BoxShadow(
                     blurRadius: 12,
-                    color: Colors.black.withOpacity(0.1),
+                    color: Colors.black.withValues(alpha: 0.1),
                   )
                 ],
               ),
@@ -261,7 +261,7 @@ class _MapPickerScreenState extends State<MapPickerScreen> {
                 boxShadow: [
                   BoxShadow(
                     blurRadius: 20,
-                    color: Colors.black.withOpacity(0.15),
+                    color: Colors.black.withValues(alpha: 0.15),
                   )
                 ],
               ),

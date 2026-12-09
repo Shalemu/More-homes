@@ -1,12 +1,19 @@
-import 'package:http/http.dart' as http;
+/// All backend endpoints in one place.
 class ApiConstants {
-  static const String baseUrl = "https://morehomes.co.tz/api/v1";
+  ApiConstants._();
 
+  static const String host = "http://169.58.200.139:9093";
+  static const String baseUrl = "$host/api/v1";
+
+  /// Version control (managed in Django admin -> App versions).
+  static const String appVersionConfig = "$host/app-version-config/";
 
   // Auth
   static const String login = "$baseUrl/auth/login/";
+  static const String logout = "$baseUrl/auth/logout/";
+  static const String tokenRefresh = "$baseUrl/auth/token/refresh/";
+  static const String me = "$baseUrl/auth/me/";
   static const String registration = "$baseUrl/auth/registration/";
-  static const String user = "$baseUrl/auth/user/";
   static const String otpVerify = "$baseUrl/auth/otp/verify/";
   static const String otpRequest = "$baseUrl/auth/otp/request/";
   static const String otpRequestForPassword = "$baseUrl/auth/request/reset-token";
@@ -14,63 +21,33 @@ class ApiConstants {
   static const String changePassword = "$baseUrl/auth/user-change-password";
   static const String roles = "$baseUrl/auth/roles/";
   static const String updateProfile = "$baseUrl/auth/update-profile/";
-  
-  //ads
- static const String addBanner = "$baseUrl/auth/ads/";
+  static const String deleteAccount = "$baseUrl/auth/delete/";
+
+  // Ads / banners
+  static const String banners = "$baseUrl/auth/ads/";
 
   // Properties
-  static const String getProperties = "$baseUrl/homes/properties/"; // All public properties
-  static const String getUploaderProperties = "$baseUrl/homes/uploader-properties/"; // Only my uploaded properties
-  static const String uploaderProperties = "$baseUrl/homes/properties/"; // Endpoint to post new property
-  static const String propertyDetail = "$baseUrl/homes/property/{uuid}"; 
-  static const String propertyDetailUploader = "$baseUrl/homes/uploader-properties/properties/"; 
-  static const String updateProperty = "$baseUrl/homes/update-property/{uuid}"; 
+  /// GET: paginated public list (filters via query). POST: create (multipart).
+  static const String properties = "$baseUrl/homes/properties/";
+  static const String myProperties = "$baseUrl/homes/uploader-properties/";
+  static const String facilities = "$baseUrl/homes/facilities/";
 
+  /// GET / PUT (multipart) / DELETE.
+  static String propertyDetail(String uuid) => "$baseUrl/homes/properties/$uuid/";
+  static String toggleBooked(String uuid) => "$baseUrl/homes/property/$uuid/toggle-booked";
 
-// feedback
-  static const String listPropertyFeedback = "$baseUrl/homes/property-feedbacks/"; //list property feedbacks
-  static const String propertyFeedback = "$baseUrl/homes/property-owner-feedbacks/"; //list property owner feedbacks
-  static const String saveFeedback = "$baseUrl/homes/property-feedbacks/"; //save property feedbacks
+  // Feedback
+  static const String propertyFeedback = "$baseUrl/homes/property-feedbacks/";
+  static const String ownerFeedback = "$baseUrl/homes/property-owner-feedbacks/";
 
-
-  // Check if user can access contact
+  // Payment
   static const String checkEligibility =
       "$baseUrl/payment/check-eligibility?subscribe_url=subscribe&invoice_url=invoice";
-
-  // Get all plans
   static const String plans = "$baseUrl/payment/plans";
-
-  // Get all user invoices
+  static const String mySubscription = "$baseUrl/payment/subscription/me";
   static const String myInvoices = "$baseUrl/payment/invoices/me";
-
-  // Dynamic: Subscribe to plan
-  static String subscribe(String planUuid) =>
-      "$baseUrl/payment/subscribe/$planUuid";
-
-  // Dynamic: Get invoice detail
-  static String invoiceDetail(String invoiceId) =>
-      "$baseUrl/payment/invoice/$invoiceId";
-
-  // Dynamic: Make payment
-  static String makePayment(String invoiceId) =>
-  "$baseUrl/payment/make-payment/$invoiceId";
-
-  //change plans
-
-static String changePlan(String planUuid) =>
-  "$baseUrl/payment/changes-subscription/$planUuid";
-
-}
-
-
-
-class MyHttpClient extends http.BaseClient {
-  final http.Client _inner = http.Client();
-
-  @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    // Bypass SSL verification (DANGEROUS for production!)
-    request.headers['Accept'] = 'application/json';
-    return _inner.send(request);
-  }
+  static String subscribe(String planUuid) => "$baseUrl/payment/subscribe/$planUuid";
+  static String changePlan(String planUuid) => "$baseUrl/payment/changes-subscription/$planUuid";
+  static String invoiceDetail(String invoiceId) => "$baseUrl/payment/invoice/$invoiceId";
+  static String makePayment(String invoiceId) => "$baseUrl/payment/make-payment/$invoiceId";
 }

@@ -3,36 +3,35 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
 
-import 'package:morehomesapp/models/property_model.dart';
-import 'package:morehomesapp/providers/auth_providers.dart';
-import 'package:morehomesapp/providers/feedback_provider.dart';
-import 'package:morehomesapp/providers/language_provider.dart';
-import 'package:morehomesapp/providers/property_provider.dart';
+import 'config/app_routes.dart';
+import 'core/network/api_client.dart';
+import 'core/updates/update_guard.dart';
+import 'l10n/app_localizations.dart';
+import 'providers/auth_providers.dart';
+import 'providers/feedback_provider.dart';
+import 'providers/language_provider.dart';
+import 'providers/payment_provider.dart';
+import 'providers/property_provider.dart';
+import 'theme/app_theme.dart';
+import 'view/home_screen.dart';
+import 'view/invoices_screen.dart';
+import 'view/login_screen.dart';
+import 'view/plans_screen.dart';
+import 'view/register_screen.dart';
+import 'view/splash_screen.dart';
 
-import 'package:morehomesapp/view/splash_screen.dart';
-import 'package:morehomesapp/view/login_screen.dart';
-import 'package:morehomesapp/view/register_screen.dart';
-import 'package:morehomesapp/view/home_screen.dart';
-import 'package:morehomesapp/view/property_details_screen.dart';
+final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
-import 'package:morehomesapp/l10n/app_localizations.dart';
-import 'package:morehomesapp/config/app_routes.dart';
-
-
-final GlobalKey<NavigatorState> navigatorKey =
-    GlobalKey<NavigatorState>();
-    
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   final authProvider = AuthProvider();
-
-  // Load session only (no routing logic here)
   await authProvider.loadUserFromPrefs();
 
-  // UI setup
-  SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  final api = ApiClient.instance;
+  authProvider.attachTo(api);
 
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
@@ -44,9 +43,9 @@ void main() async {
 }
 
 class MyApp extends StatelessWidget {
-  final AuthProvider authProvider;
-
   const MyApp({super.key, required this.authProvider});
+
+  final AuthProvider authProvider;
 
   @override
   Widget build(BuildContext context) {
@@ -55,6 +54,7 @@ class MyApp extends StatelessWidget {
         ChangeNotifierProvider.value(value: authProvider),
         ChangeNotifierProvider(create: (_) => PropertyProvider()),
         ChangeNotifierProvider(create: (_) => FeedbackProvider()),
+        ChangeNotifierProvider(create: (_) => PaymentProvider()),
         ChangeNotifierProvider(create: (_) => LanguageProvider()),
       ],
       child: const AppRoot(),
@@ -62,19 +62,41 @@ class MyApp extends StatelessWidget {
   }
 }
 
-class AppRoot extends StatelessWidget {
+class AppRoot extends StatefulWidget {
   const AppRoot({super.key});
 
   @override
+  State<AppRoot> createState() => _AppRootState();
+}
+
+class _AppRootState extends State<AppRoot> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final navigator = navigatorKey.currentState;
+    if (state == AppLifecycleState.resumed && navigator != null) UpdateGuard.onResume(navigator);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final lang = Provider.of<LanguageProvider>(context);
+    final lang = context.watch<LanguageProvider>();
 
     return MaterialApp(
-      navigatorKey: navigatorKey, 
+      navigatorKey: navigatorKey,
       title: 'More Homes',
       debugShowCheckedModeBanner: false,
-
-      // Localization
+      theme: AppTheme.light,
       locale: lang.locale,
       supportedLocales: AppLocalizations.supportedLocales,
       localizationsDelegates: const [
@@ -83,32 +105,38 @@ class AppRoot extends StatelessWidget {
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-
-      // Theme
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
-      ),
-
-      
       home: const SplashScreen(),
-
-      // Routes
       routes: {
-        AppRoutes.login: (context) => const LoginScreen(),
-        AppRoutes.registration: (context) => const RegisterScreen(),
-        AppRoutes.home: (context) => const HomeScreen(),
-      },
-
-      // Dynamic route
-      onGenerateRoute: (settings) {
-        if (settings.name == AppRoutes.propertyDetail) {
-          final property = settings.arguments as PropertyModel;
-          return MaterialPageRoute(
-            builder: (_) => PropertyDetailScreen(property: property),
-          );
-        }
-        return null;
+        AppRoutes.login: (_) => const LoginScreen(),
+        AppRoutes.registration: (_) => const RegisterScreen(),
+        AppRoutes.home: (_) => const HomeScreen(),
+        AppRoutes.plans: (_) => const PlansScreen(),
+        AppRoutes.invoices: (_) => const InvoicesScreen(),
       },
     );
+  }
+}
+
+bool _signingOut = false;
+
+/// Clears every user-scoped cache and returns to the login screen.
+/// Re-entrant calls (e.g. the shell reacting to the session being cleared)
+/// are ignored.
+Future<void> signOut(BuildContext context, {bool callServer = true}) async {
+  if (_signingOut) return;
+  _signingOut = true;
+  try {
+    final auth = context.read<AuthProvider>();
+    context.read<PropertyProvider>().clear();
+    context.read<FeedbackProvider>().clear();
+    context.read<PaymentProvider>().clear();
+    if (callServer) {
+      await auth.logout();
+    } else {
+      await auth.clearSession();
+    }
+    navigatorKey.currentState?.pushNamedAndRemoveUntil(AppRoutes.login, (_) => false);
+  } finally {
+    _signingOut = false;
   }
 }

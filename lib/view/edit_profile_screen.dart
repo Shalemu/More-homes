@@ -2,61 +2,66 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:morehomesapp/providers/auth_providers.dart';
 import 'package:provider/provider.dart';
-import '../theme/app_color.dart';
 
+import '../providers/auth_providers.dart';
+import '../theme/app_color.dart';
+import '../widget/app_image.dart';
+import '../widget/auth_scaffold.dart';
+import '../widget/phone_field.dart';
+import '../widget/top_notification.dart';
 
 class EditProfileScreen extends StatefulWidget {
-  const EditProfileScreen({Key? key}) : super(key: key);
+  const EditProfileScreen({super.key});
 
   @override
   State<EditProfileScreen> createState() => _EditProfileScreenState();
 }
 
 class _EditProfileScreenState extends State<EditProfileScreen> {
-  late TextEditingController firstNameController;
-  late TextEditingController lastNameController;
-  late TextEditingController phoneController;
-  late TextEditingController emailController;
-  String gender = "Male";
-
-  final ImagePicker _picker = ImagePicker();
-  File? _selectedImage;
-  bool _saving = false;
+  final _form = GlobalKey<FormState>();
+  late final _user = context.read<AuthProvider>().user!;
+  late final _firstName = TextEditingController(text: _user.firstName);
+  late final _lastName = TextEditingController(text: _user.lastName);
+  late final _email = TextEditingController(text: _user.email);
+  late final _phone = TextEditingController(text: PhoneField.local(_user.phone));
+  late final _location = TextEditingController(text: _user.location);
+  File? _image;
 
   @override
-  void initState() {
-    super.initState();
-    final authProvider = Provider.of<AuthProvider>(context, listen: false);
-    final user = authProvider.user;
-
-    firstNameController = TextEditingController(text: user?.firstName ?? '');
-    lastNameController = TextEditingController(text: user?.lastName ?? '');
-    phoneController = TextEditingController(text: user?.phone ?? '');
-    emailController = TextEditingController(text: user?.email ?? '');
+  void dispose() {
+    for (final c in [_firstName, _lastName, _email, _phone, _location]) {
+      c.dispose();
+    }
+    super.dispose();
   }
 
-  Future<void> _pickImage() async {
+  Future<void> _pickImage(ImageSource source) async {
+    final picked = await ImagePicker().pickImage(source: source, maxWidth: 800, maxHeight: 800, imageQuality: 85);
+    if (picked != null) setState(() => _image = File(picked.path));
+  }
+
+  void _chooseSource() {
     showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
-        child: Wrap(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
-              leading: const Icon(Icons.photo_camera),
+              leading: const Icon(Icons.photo_camera_outlined),
               title: const Text('Take a photo'),
-              onTap: () async {
+              onTap: () {
                 Navigator.pop(ctx);
-                await _selectImage(ImageSource.camera);
+                _pickImage(ImageSource.camera);
               },
             ),
             ListTile(
-              leading: const Icon(Icons.photo_library),
+              leading: const Icon(Icons.photo_library_outlined),
               title: const Text('Choose from gallery'),
-              onTap: () async {
+              onTap: () {
                 Navigator.pop(ctx);
-                await _selectImage(ImageSource.gallery);
+                _pickImage(ImageSource.gallery);
               },
             ),
           ],
@@ -65,214 +70,111 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     );
   }
 
-  Future<void> _selectImage(ImageSource source) async {
-    final picked = await _picker.pickImage(
-      source: source,
-      maxWidth: 800,
-      imageQuality: 80,
-    );
-    if (picked != null) {
-      setState(() => _selectedImage = File(picked.path));
-    }
-  }
-
-  @override
-  void dispose() {
-    firstNameController.dispose();
-    lastNameController.dispose();
-    phoneController.dispose();
-    emailController.dispose();
-    super.dispose();
+  Future<void> _save() async {
+    if (!_form.currentState!.validate()) return;
+    final result = await context.read<AuthProvider>().updateProfile(
+          firstName: _firstName.text.trim(),
+          lastName: _lastName.text.trim(),
+          phone: PhoneField.full(_phone),
+          email: _email.text.trim().toLowerCase(),
+          location: _location.text.trim(),
+          profileImage: _image,
+        );
+    if (!mounted) return;
+    TopNotification.fromResult(context, result, successMessage: 'Profile updated');
+    if (result.success) Navigator.pop(context);
   }
 
   @override
   Widget build(BuildContext context) {
-    final authProvider = Provider.of<AuthProvider>(context);
+    final loading = context.watch<AuthProvider>().isLoading;
 
     return Scaffold(
-      backgroundColor: Colors.grey.shade100,
-      appBar: AppBar(
-        backgroundColor: Colors.white,
-        elevation: 1,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios, color: Colors.black),
-          onPressed: () => Navigator.pop(context),
-        ),
-        title: const Text(
-          "Edit Profile",
-          style: TextStyle(
-            color: Colors.black,
-            fontWeight: FontWeight.bold,
-            fontSize: 18,
-          ),
-        ),
-        centerTitle: true,
-      ),
-      body: authProvider.isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : SingleChildScrollView(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                children: [
-                  // Profile picture
-                  Stack(
-                    alignment: Alignment.bottomRight,
-                    children: [
-                      CircleAvatar(
-                        radius: 50,
-                        backgroundImage: _selectedImage != null
-                            ? FileImage(_selectedImage!) as ImageProvider
-                            : (authProvider.user?.profilePictureUrl != null
-                                ? NetworkImage(
-                                    authProvider.user!.profilePictureUrl!,
-                                  )
-                                : const AssetImage(
-                                    'assets/images/profile_placeholder.png',
-                                  )),
+      appBar: AppBar(title: const Text('Edit profile')),
+      body: Form(
+        key: _form,
+        child: ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
+            Center(
+              child: GestureDetector(
+                onTap: _chooseSource,
+                child: Stack(
+                  children: [
+                    ClipOval(
+                      child: SizedBox(
+                        width: 108,
+                        height: 108,
+                        child: _image != null
+                            ? Image.file(_image!, fit: BoxFit.cover)
+                            : UserAvatar(url: _user.profilePictureUrl, initials: _user.initials, size: 108),
                       ),
-                      Container(
+                    ),
+                    Positioned(
+                      right: 0,
+                      bottom: 0,
+                      child: Container(
+                        padding: const EdgeInsets.all(8),
                         decoration: BoxDecoration(
-                          shape: BoxShape.circle,
                           color: AppColors.primary,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: Colors.white, width: 3),
                         ),
-                        child: IconButton(
-                          icon: const Icon(Icons.camera_alt,
-                              size: 18, color: Colors.white),
-                          onPressed: _pickImage,
-                        ),
+                        child: const Icon(Icons.camera_alt_rounded, color: Colors.white, size: 18),
                       ),
-                    ],
-                  ),
-                  const SizedBox(height: 25),
-                  _buildTextField("First Name", firstNameController),
-                  _buildTextField("Last Name", lastNameController),
-                  _buildDropdown(),
-                  _buildTextField("Phone Number", phoneController),
-                  _buildTextField("Email", emailController),
-                  const SizedBox(height: 30),
-                  ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppColors.primary,
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12)),
-                      minimumSize: const Size(double.infinity, 55),
                     ),
-                    onPressed: _saving
-                        ? null
-                        : () async {
-                            if (authProvider.user == null) return;
-
-                            setState(() => _saving = true);
-
-                            final result = await authProvider.updateProfile(
-                              firstName: firstNameController.text.trim(),
-                              lastName: lastNameController.text.trim(),
-                              phone: phoneController.text.trim(),
-                              email: emailController.text.trim(),
-                              profileImage: _selectedImage,
-                            );
-
-                            if (!context.mounted) return;
-                            setState(() => _saving = false);
-
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  result['success'] == true
-                                      ? 'Profile updated successfully'
-                                      : (result['message'] ??
-                                          'Failed to update profile'),
-                                ),
-                              ),
-                            );
-
-                            if (result['success'] == true) {
-                              Navigator.pop(context);
-                            }
-                          },
-                    icon: _saving
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Icon(Icons.save, color: Colors.white),
-                    label: Text(
-                      _saving ? "Saving..." : "Save Changes",
-                      style: const TextStyle(
-                          fontSize: 16,
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-    );
-  }
-
-  Widget _buildTextField(String label, TextEditingController controller) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label,
-              style: const TextStyle(
-                  fontWeight: FontWeight.w600, fontSize: 14, color: Colors.black87)),
-          const SizedBox(height: 6),
-          TextField(
-            controller: controller,
-            decoration: InputDecoration(
-              hintText: label,
-              hintStyle: const TextStyle(color: Colors.grey),
-              filled: true,
-              fillColor: Colors.white,
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide.none,
+            const SizedBox(height: 28),
+            Row(
+              children: [
+                Expanded(
+                  child: TextFormField(
+                    controller: _firstName,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(labelText: 'First name'),
+                    validator: (v) => requiredField(v, 'First name'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: TextFormField(
+                    controller: _lastName,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(labelText: 'Last name'),
+                    validator: (v) => requiredField(v, 'Last name'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            TextFormField(
+              controller: _email,
+              keyboardType: TextInputType.emailAddress,
+              decoration: const InputDecoration(labelText: 'Email', prefixIcon: Icon(Icons.mail_outline_rounded)),
+              validator: emailValidator,
+            ),
+            const SizedBox(height: 14),
+            PhoneField(controller: _phone),
+            const SizedBox(height: 14),
+            TextFormField(
+              controller: _location,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                labelText: 'City / area',
+                prefixIcon: Icon(Icons.location_city_outlined),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
-    );
-  }
-
-  Widget _buildDropdown() {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text("Gender",
-              style: TextStyle(
-                  fontWeight: FontWeight.w600, fontSize: 14, color: Colors.black87)),
-          const SizedBox(height: 6),
-          DropdownButtonFormField<String>(
-            value: gender,
-            items: const [
-              DropdownMenuItem(value: "Male", child: Text("Male")),
-              DropdownMenuItem(value: "Female", child: Text("Female")),
-            ],
-            onChanged: (value) => setState(() => gender = value!),
-            decoration: InputDecoration(
-              filled: true,
-              fillColor: Colors.white,
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide.none,
-              ),
-            ),
-          ),
-        ],
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+          child: LoadingButton(label: 'Save changes', loading: loading, onPressed: _save),
+        ),
       ),
     );
   }

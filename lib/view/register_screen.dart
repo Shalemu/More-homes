@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
-import 'package:morehomesapp/theme/app_color.dart';
-import 'package:morehomesapp/widget/input_widget.dart';
-import 'package:morehomesapp/models/user_model.dart';
-import 'package:morehomesapp/widget/top_notification.dart';
+
+import '../models/user_model.dart';
 import '../services/auth_services.dart';
-import '../config/app_routes.dart';
+import '../theme/app_color.dart';
+import '../widget/auth_scaffold.dart';
+import '../widget/phone_field.dart';
+import '../widget/top_notification.dart';
+import 'login_screen.dart';
 
 class RegisterScreen extends StatefulWidget {
   const RegisterScreen({super.key});
@@ -14,558 +16,231 @@ class RegisterScreen extends StatefulWidget {
 }
 
 class _RegisterScreenState extends State<RegisterScreen> {
-  final _firstNameController = TextEditingController();
-  final _lastNameController = TextEditingController();
-  final _emailController = TextEditingController();
-  final _phoneController = TextEditingController(text: '+255 ');
-  final _locationController = TextEditingController();
-  final _passwordController = TextEditingController();
+  final _form = GlobalKey<FormState>();
+  final _firstName = TextEditingController();
+  final _lastName = TextEditingController();
+  final _email = TextEditingController();
+  final _phone = TextEditingController();
+  final _location = TextEditingController();
+  final _password = TextEditingController();
+  final _confirm = TextEditingController();
+  final _service = AuthService();
 
-  bool _obscurePassword = true;
-  bool _isLoading = false;
-  bool _isLoadingRoles = true;
   List<Map<String, dynamic>> _roles = [];
-  int? _selectedRoleId;
+  int? _roleId;
+  bool _rolesLoading = true;
+  bool _loading = false;
 
   @override
   void initState() {
     super.initState();
-    _fetchRoles();
+    _loadRoles();
   }
 
-  Future<void> _fetchRoles() async {
-    debugPrint("Fetching roles...");
-    try {
-      final roles = await AuthService().getRoles();
-      debugPrint("Fetched roles: $roles");
-      setState(() {
-        _roles = roles;
-        _isLoadingRoles = false;
-      });
-    } catch (e) {
-      debugPrint("Failed to load roles: $e");
-      setState(() {
-        _isLoadingRoles = false;
-        _roles = [];
-      });
+  @override
+  void dispose() {
+    for (final c in [_firstName, _lastName, _email, _phone, _location, _password, _confirm]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _loadRoles() async {
+    final roles = await _service.getRoles();
+    if (!mounted) return;
+    setState(() {
+      _roles = roles;
+      _rolesLoading = false;
+      if (_roles.isNotEmpty) _roleId ??= _roles.first['id'] as int?;
+    });
+  }
+
+  String _roleLabel(String name) {
+    switch (name.toLowerCase()) {
+      case 'customer':
+        return "I'm looking for a home";
+      case 'owner':
+        return 'I own properties';
+      case 'broker':
+        return "I'm a broker / agent";
+      default:
+        return name[0].toUpperCase() + name.substring(1);
     }
   }
 
-  void _togglePasswordVisibility() {
-    setState(() => _obscurePassword = !_obscurePassword);
-  }
-
-  void validatePhone(String digits, BuildContext context) {
-    if (digits.length < 9) return;
-
-    if (digits.length == 9) {
-      TopNotification.show(
-        context,
-        message: "Valid phone number",
-        color: Colors.green,
-        icon: Icons.check_circle,
-      );
-    } else {
-      TopNotification.show(
-        context,
-        message: "Invalid phone number",
-        color: Colors.redAccent,
-        icon: Icons.error_outline,
-      );
+  IconData _roleIcon(String name) {
+    switch (name.toLowerCase()) {
+      case 'customer':
+        return Icons.search_rounded;
+      case 'owner':
+        return Icons.home_work_rounded;
+      case 'broker':
+        return Icons.handshake_rounded;
+      default:
+        return Icons.person_rounded;
     }
   }
 
   Future<void> _register() async {
-    final firstName = _firstNameController.text.trim();
-    final lastName = _lastNameController.text.trim();
-    final email = _emailController.text.trim();
-    final location = _locationController.text.trim();
-    final password = _passwordController.text.trim();
-
-    String phone = _phoneController.text.replaceAll(' ', '').trim();
-
-    // Normalize phone
-    if (phone.startsWith('0')) {
-      phone = '+255${phone.substring(1)}';
-    } else if (phone.startsWith('255')) {
-      phone = '+$phone';
-    } else if (!phone.startsWith('+255')) {
-      phone = '+255$phone';
-    }
-
-    debugPrint("Phone after formatting: $phone");
-
-    // Validate phone
-    if (!RegExp(r'^\+255\d{9}$').hasMatch(phone)) {
-      TopNotification.show(
-        context,
-        message: "Invalid phone number format",
-        color: Colors.redAccent,
-        icon: Icons.error_outline,
-      );
+    if (!_form.currentState!.validate()) return;
+    if (_roleId == null) {
+      TopNotification.error(context, 'Choose how you will use More Homes');
       return;
     }
+    FocusScope.of(context).unfocus();
+    setState(() => _loading = true);
 
-    // Validate empty fields
-    if ([
-      firstName,
-      lastName,
-      email,
-      phone,
-      location,
-      password,
-    ].any((e) => e.isEmpty)) {
-      TopNotification.show(
-        context,
-        message: "Please fill in all fields",
-        color: Colors.redAccent,
-        icon: Icons.error_outline,
-      );
+    final result = await _service.register(UserModel(
+      uuid: '',
+      firstName: _firstName.text.trim(),
+      lastName: _lastName.text.trim(),
+      phone: PhoneField.full(_phone),
+      email: _email.text.trim().toLowerCase(),
+      location: _location.text.trim(),
+      password: _password.text,
+      groups: [_roleId!],
+    ));
+    if (!mounted) return;
+    setState(() => _loading = false);
+
+    if (!result.success) {
+      TopNotification.error(context, result.message);
       return;
     }
-
-    if (_selectedRoleId == null) {
-      TopNotification.show(
-        context,
-        message: "Please select a user type",
-        color: Colors.redAccent,
-        icon: Icons.error_outline,
-      );
-      return;
-    }
-
-    setState(() => _isLoading = true);
-
-    try {
-      final user = UserModel(
-        uuid: '',
-        firstName: firstName,
-        lastName: lastName,
-        email: email,
-        phone: phone,
-        location: location,
-        password: password,
-        groups: [_selectedRoleId!],
-      );
-
-      debugPrint("User object: ${user.toJson()}");
-
-      final authService = AuthService();
-      final response = await authService.register(data: user);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        TopNotification.show(
-          context,
-          message: "Registration successful",
-          color: AppColors.primary,
-          icon: Icons.check_circle,
-        );
-
-        Future.delayed(const Duration(seconds: 2), () {
-          if (!mounted) return;
-          Navigator.pushReplacementNamed(context, AppRoutes.login);
-        });
-      } else {
-        TopNotification.show(
-          context,
-          message: "Registration failed. Try again",
-          color: Colors.redAccent,
-          icon: Icons.error_outline,
-        );
-      }
-    } catch (e, stackTrace) {
-      debugPrint('Register error: $e\n$stackTrace');
-
-      TopNotification.show(
-        context,
-        message: "Something went wrong. Please try again",
-        color: Colors.redAccent,
-        icon: Icons.error_outline,
-      );
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
-  }
-
-  String? selectedRoleName() {
-    final role = _roles.firstWhere(
-      (r) => r['id'] == _selectedRoleId,
-      orElse: () => {},
-    );
-    return role['name']?.toString();
-  }
-
-  IconData _roleIcon(String role) {
-    final r = role.toLowerCase();
-    if (r.contains('premium') || r.contains('vip')) {
-      return Icons.workspace_premium;
-    }
-    if (r.contains('agent') || r.contains('pro')) {
-      return Icons.verified;
-    }
-    return Icons.person;
+    TopNotification.success(context, 'Account created. Sign in to verify your phone.');
+    Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => const LoginScreen()), (_) => false);
   }
 
   @override
   Widget build(BuildContext context) {
-    final screenWidth = MediaQuery.of(context).size.width;
-    final isSmallScreen = screenWidth < 380;
-
-    return Scaffold(
-      backgroundColor: const Color(0xFFF5F6FA),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: EdgeInsets.symmetric(
-            horizontal: isSmallScreen ? 20 : 30,
-            vertical: 25,
-          ),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 500),
-            child: Center(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  // Logo
-                  SizedBox(
-                    width: MediaQuery.of(context).size.width * 0.45,
-                    height: MediaQuery.of(context).size.width * 0.45,
-                    child: Image.asset(
-                      'assets/logo/logo.png',
-                      fit: BoxFit.contain,
-                      errorBuilder: (context, error, stackTrace) {
-                        return FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text(
-                            'More Homes',
-                            style: TextStyle(
-                              fontSize: MediaQuery.of(context).size.width < 400
-                                  ? 24
-                                  : 34,
-                              fontWeight: FontWeight.bold,
-                              color: AppColors.primary,
-                              letterSpacing: 1.1,
-                            ),
+    return AuthScaffold(
+      showBack: true,
+      title: 'Create account',
+      subtitle: 'Join More Homes in less than a minute',
+      child: Form(
+        key: _form,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text('I want to', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+            const SizedBox(height: 10),
+            if (_rolesLoading)
+              const Center(child: Padding(padding: EdgeInsets.all(12), child: CircularProgressIndicator()))
+            else if (_roles.isEmpty)
+              TextButton.icon(
+                onPressed: () {
+                  setState(() => _rolesLoading = true);
+                  _loadRoles();
+                },
+                icon: const Icon(Icons.refresh),
+                label: const Text('Could not load account types. Retry'),
+              )
+            else
+              ..._roles.map((role) {
+                final selected = role['id'] == _roleId;
+                final name = role['name'].toString();
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => setState(() => _roleId = role['id'] as int?),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: selected ? AppColors.primarySoft : AppColors.surface,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: selected ? AppColors.primary : AppColors.border, width: 1.4),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(_roleIcon(name), color: selected ? AppColors.primary : AppColors.textSecondary),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(_roleLabel(name), style: const TextStyle(fontWeight: FontWeight.w600)),
                           ),
-                        );
-                      },
-                    ),
-                  ),
-
-                  const SizedBox(height: 20),
-                  Text(
-                    'Create Account',
-                    style: TextStyle(
-                      fontSize: isSmallScreen ? 22 : 26,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.black87,
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-
-                  /// ROLE SECTION (PREMIUM UI)
-                  _isLoadingRoles
-                      ? const CircularProgressIndicator()
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // Row(
-                            //   mainAxisAlignment: MainAxisAlignment.center,
-                            //   children: const [
-                            //     Text(
-                            //       "Select Account Type",
-                            //       style: TextStyle(
-                            //         fontSize: 18,
-                            //         fontWeight: FontWeight.bold,
-                            //       ),
-                            //     ),
-                            //     SizedBox(width: 5),
-                            //     Text(
-                            //       "*",
-                            //       style: TextStyle(
-                            //         color: Colors.red,
-                            //         fontSize: 20,
-                            //         fontWeight: FontWeight.bold,
-                            //       ),
-                            //     ),
-                            //   ],
-                            // ),
-
-                            const SizedBox(height: 15),
-
-                            /// SINGLE ROW SCROLLABLE
-                            SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              child: Row(
-                                children: _roles.map((role) {
-                                  final isSelected =
-                                      _selectedRoleId == role['id'];
-                                  final name = role['name'].toString();
-
-                                  return GestureDetector(
-                                    onTap: () {
-                                      setState(() {
-                                        _selectedRoleId = role['id'];
-                                      });
-                                    },
-                                    child: AnimatedContainer(
-                                      duration: const Duration(
-                                        milliseconds: 200,
-                                      ),
-                                      margin: const EdgeInsets.only(right: 10),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 14,
-                                        vertical: 8,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: isSelected
-                                            ? AppColors.primary
-                                            : Colors.white,
-                                        borderRadius: BorderRadius.circular(
-                                          10,
-                                        ), // pill shape
-                                        border: Border.all(
-                                          color: isSelected
-                                              ? AppColors.primary
-                                              : Colors.grey.shade300,
-                                        ),
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            _roleIcon(name),
-                                            size: 16,
-                                            color: isSelected
-                                                ? Colors.white
-                                                : Colors.grey,
-                                          ),
-                                          const SizedBox(width: 6),
-
-                                          Text(
-                                            name,
-                                            style: TextStyle(
-                                              fontSize: 13,
-                                              fontWeight: FontWeight.w500,
-                                              color: isSelected
-                                                  ? Colors.white
-                                                  : Colors.black87,
-                                            ),
-                                          ),
-
-                                          if (isSelected) ...[
-                                            const SizedBox(width: 6),
-                                            const Icon(
-                                              Icons.check,
-                                              size: 16,
-                                              color: Colors.white,
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                    ),
-                                  );
-                                }).toList(),
-                              ),
-                            ),
-                          ],
-                        ),
-                  const SizedBox(height: 20),
-
-                  // Form fields
-                  _buildTextField(
-                    _firstNameController,
-                    'First Name',
-                    Icons.person,
-                  ),
-                  _buildTextField(
-                    _lastNameController,
-                    'Last Name',
-                    Icons.person_outline,
-                  ),
-                  _buildTextField(_emailController, 'Email', Icons.email),
-                  _buildPhoneField(),
-                  _buildTextField(
-                    _locationController,
-                    'Location',
-                    Icons.location_on,
-                  ),
-                  _buildPasswordField(),
-
-                  // Show service charge only for owners
-                  // if ((selectedRoleName()?.toLowerCase() ?? '') == 'owner')
-                  //   _buildTextField(
-                  //     _serviceChargeController,
-                  //     'Service Charge',
-                  //     Icons.monetization_on,
-                  //     keyboardType: TextInputType.number,
-                  //   ),
-
-                  // const SizedBox(height: 25),
-
-                  // Submit Button
-                  SizedBox(
-                    width: double.infinity,
-                    child: _isLoading
-                        ? const Center(child: CircularProgressIndicator())
-                        : ElevatedButton(
-                            onPressed: _register,
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: AppColors.primary,
-                              padding: const EdgeInsets.symmetric(vertical: 15),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                            child: const Text(
-                              'Sign Up',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
+                          Icon(
+                            selected ? Icons.radio_button_checked : Icons.radio_button_off,
+                            color: selected ? AppColors.primary : AppColors.border,
                           ),
-                  ),
-                  const SizedBox(height: 20),
-
-                  GestureDetector(
-                    onTap: () {
-                      Navigator.pushReplacementNamed(context, AppRoutes.login);
-                    },
-                    child: const Text(
-                      "Back to Login",
-                      style: TextStyle(
-                        color: AppColors.primary,
-                        fontWeight: FontWeight.bold,
+                        ],
                       ),
                     ),
                   ),
-                ],
+                );
+              }),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: TextFormField(
+                    controller: _firstName,
+                    textCapitalization: TextCapitalization.words,
+                    textInputAction: TextInputAction.next,
+                    decoration: const InputDecoration(labelText: 'First name'),
+                    validator: (v) => requiredField(v, 'First name'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: TextFormField(
+                    controller: _lastName,
+                    textCapitalization: TextCapitalization.words,
+                    textInputAction: TextInputAction.next,
+                    decoration: const InputDecoration(labelText: 'Last name'),
+                    validator: (v) => requiredField(v, 'Last name'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            TextFormField(
+              controller: _email,
+              keyboardType: TextInputType.emailAddress,
+              textInputAction: TextInputAction.next,
+              decoration: const InputDecoration(labelText: 'Email', prefixIcon: Icon(Icons.mail_outline_rounded)),
+              validator: emailValidator,
+            ),
+            const SizedBox(height: 14),
+            PhoneField(controller: _phone, textInputAction: TextInputAction.next),
+            const SizedBox(height: 14),
+            TextFormField(
+              controller: _location,
+              textCapitalization: TextCapitalization.words,
+              textInputAction: TextInputAction.next,
+              decoration: const InputDecoration(
+                labelText: 'City / area',
+                prefixIcon: Icon(Icons.location_city_outlined),
               ),
+              validator: (v) => requiredField(v, 'Location'),
             ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTextField(
-    TextEditingController controller,
-    String label,
-    IconData icon, {
-    TextInputType keyboardType = TextInputType.text,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 15),
-      child: TextField(
-        controller: controller,
-        keyboardType: keyboardType,
-        decoration: inputDecoration(label, icon),
-      ),
-    );
-  }
-
-  Widget _buildPhoneField() {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 15),
-      child: Focus(
-        onFocusChange: (hasFocus) {
-          if (hasFocus && _phoneController.text.isEmpty) {
-            _phoneController.text = '+255 ';
-            _phoneController.selection = TextSelection.fromPosition(
-              TextPosition(offset: _phoneController.text.length),
-            );
-          } else if (!hasFocus &&
-              (_phoneController.text.trim() == '+255' ||
-                  _phoneController.text.trim() == '+255 ')) {
-            _phoneController.clear();
-          }
-        },
-        child: TextField(
-          controller: _phoneController,
-          keyboardType: TextInputType.number,
-          decoration: inputDecoration('Phone Number', Icons.phone),
-          onChanged: (value) {
-            String digits = value.replaceAll(RegExp(r'[^0-9]'), '');
-
-            if (digits.startsWith('255')) {
-              digits = digits.substring(3);
-            }
-
-            if (digits.length > 9) {
-              digits = digits.substring(0, 9);
-            }
-
-            String formatted = '';
-            for (int i = 0; i < digits.length; i++) {
-              formatted += digits[i];
-              if (i == 2 || i == 5) formatted += ' ';
-            }
-
-            String finalText = '+255 $formatted'.trim();
-
-            if (_phoneController.text == finalText) return;
-
-            _phoneController.value = TextEditingValue(
-              text: finalText,
-              selection: TextSelection.collapsed(offset: finalText.length),
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPasswordField() {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 15),
-      child: TextField(
-        controller: _passwordController,
-        obscureText: _obscurePassword,
-        decoration: inputDecoration(
-          'Password',
-          Icons.lock,
-          suffix: IconButton(
-            icon: Icon(
-              _obscurePassword ? Icons.visibility_off : Icons.visibility,
+            const SizedBox(height: 14),
+            PasswordField(
+              controller: _password,
+              textInputAction: TextInputAction.next,
+              validator: (v) => (v ?? '').length < 8 ? 'Use at least 8 characters' : null,
             ),
-            onPressed: _togglePasswordVisibility,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// ignore: unused_element
-class _UserTypeCheckbox extends StatelessWidget {
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _UserTypeCheckbox({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(
-          color: selected ? AppColors.primary : Colors.transparent,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: selected ? AppColors.primary : Colors.grey),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: selected ? Colors.white : Colors.black,
-            fontWeight: FontWeight.w600,
-          ),
+            const SizedBox(height: 14),
+            PasswordField(
+              controller: _confirm,
+              label: 'Confirm password',
+              textInputAction: TextInputAction.done,
+              validator: (v) => v != _password.text ? 'Passwords do not match' : null,
+            ),
+            const SizedBox(height: 24),
+            LoadingButton(label: 'Create account', loading: _loading, onPressed: _register),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Text('Already have an account?', style: TextStyle(color: AppColors.textSecondary)),
+                TextButton(
+                  onPressed: () => Navigator.maybePop(context),
+                  child: const Text('Sign in', style: TextStyle(fontWeight: FontWeight.w700)),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );

@@ -1,1286 +1,742 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
-import 'package:intl/intl.dart';
-import 'package:morehomesapp/core/app_dialog.dart';
-import 'package:morehomesapp/models/feedback_model.dart';
-import 'package:morehomesapp/models/min_property_model.dart';
-import 'package:morehomesapp/services/payment_service.dart';
-import 'package:morehomesapp/theme/app_color.dart';
-// import 'package:morehomesapp/utils/navigation_helper.dart';
-import 'package:morehomesapp/view/login_screen.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+import '../core/app_dialog.dart';
+import '../models/feedback_model.dart';
 import '../models/property_model.dart';
-import '../providers/auth_providers.dart';
 import '../providers/feedback_provider.dart';
 import '../providers/property_provider.dart';
-import 'invoice_screen .dart';
+import '../services/payment_service.dart';
+import '../theme/app_color.dart';
+import '../utils/constants.dart';
+import '../utils/formatters.dart';
+import '../widget/app_image.dart';
+import '../widget/property_card.dart';
+import '../widget/state_views.dart';
+import '../widget/top_notification.dart';
+import 'add_property_screen.dart';
+import 'invoices_screen.dart';
 import 'plans_screen.dart';
 
 class PropertyDetailScreen extends StatefulWidget {
-  final PropertyModel property;
   const PropertyDetailScreen({super.key, required this.property});
+
+  final PropertyModel property;
 
   @override
   State<PropertyDetailScreen> createState() => _PropertyDetailScreenState();
 }
 
 class _PropertyDetailScreenState extends State<PropertyDetailScreen> {
-  int _currentImageIndex = 0;
-  bool _showFullDescription = false;
-  final TextEditingController _commentController = TextEditingController();
-  bool isSending = false;
-
-  final String _backendHost = 'http://213.199.45.65';
-  final int _backendPort = 9099;
+  late PropertyModel _property = widget.property;
+  bool _checkingAccess = false;
+  List<FeedbackModel> _messages = [];
 
   @override
   void initState() {
     super.initState();
-
-    // Delay to ensure context is ready
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      final feedbackProvider = Provider.of<FeedbackProvider>(
-        context,
-        listen: false,
-      );
-      final authProvider = Provider.of<AuthProvider>(context, listen: false);
-
-      // Load token from AuthProvider (already loaded from SharedPreferences at app start)
-      String? token = authProvider.accessToken;
-
-      if (token != null && token.isNotEmpty) {
-        await feedbackProvider.loadFeedbackForProperty(
-          token: token,
-          propertyUuid: widget.property.uuid,
-        );
-      } else {
-        print("⚠No access token found. User might not be logged in.");
-      }
-    });
+    _load();
   }
 
-  // facility icon map (kept small & extendable)
-  final Map<String, IconData> _facilityIcons = {
-    'parking': Icons.local_parking,
-    'swimming pool': Icons.pool,
-    'garden': Icons.park,
-    'security': Icons.security,
-    'gym': Icons.fitness_center,
-    'internet': Icons.wifi,
-    'air conditioning': Icons.ac_unit,
-    'furnished': Icons.chair,
-  };
+  /// Fetches the full record (and counts the view on the server).
+  Future<void> _load() async {
+    final fresh = await context.read<PropertyProvider>().fetchDetail(widget.property.uuid);
+    if (!mounted || fresh == null) return;
+    setState(() => _property = fresh);
+    if (fresh.isOwner) _loadMessages();
+  }
 
-  String _fixImageUrl(String url) {
-    try {
-      if (url.startsWith('http')) {
-        // Already a full URL, return as is
-        return url;
-      } else {
-        // Relative path from backend
-        return 'http://$_backendHost:$_backendPort/$url'
-            .replaceAll('//', '/')
-            .replaceFirst(':/', '://');
-      }
-    } catch (e) {
-      debugPrint('Error fixing image URL ($url): $e');
-      return url;
+  Future<void> _loadMessages() async {
+    final page = await context.read<FeedbackProvider>().forProperty(_property.uuid);
+    if (mounted) setState(() => _messages = page.items);
+  }
+
+  // ------------------------------------------------------------ contact flow
+
+  Future<void> _contactOwner() async {
+    setState(() => _checkingAccess = true);
+    final result = await PaymentService().checkEligibility();
+    if (!mounted) return;
+    setState(() => _checkingAccess = false);
+
+    switch (result.access) {
+      case ContactAccess.allowed:
+        _showContactSheet();
+      case ContactAccess.needsPlan:
+        final go = await AppDialog.confirm(
+          context,
+          icon: Icons.lock_outline_rounded,
+          title: 'Unlock owner contacts',
+          message: result.message.isNotEmpty ? result.message : 'Subscribe to a plan to contact property owners.',
+          confirmText: 'View plans',
+        );
+        if (go && mounted) {
+          Navigator.push(context, MaterialPageRoute(builder: (_) => const PlansScreen(standalone: true)));
+        }
+      case ContactAccess.needsPayment:
+        final go = await AppDialog.confirm(
+          context,
+          icon: Icons.receipt_long_rounded,
+          title: 'Complete your payment',
+          message: result.message.isNotEmpty ? result.message : 'Pay your pending invoice to unlock contacts.',
+          confirmText: 'Pay invoice',
+        );
+        if (go && mounted) {
+          Navigator.push(context, MaterialPageRoute(builder: (_) => const InvoicesScreen()));
+        }
+      case ContactAccess.error:
+        TopNotification.error(context, result.message);
     }
   }
 
-  IconData _getFacilityIcon(String name) {
-    final key = name.toLowerCase();
-    return _facilityIcons[key] ?? Icons.check;
+  void _showContactSheet() {
+    final phone = _property.uploaderPhone;
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              UserAvatar(url: _property.uploaderImageUrl, initials: _initials(_property.uploaderName), size: 64),
+              const SizedBox(height: 10),
+              Text(_property.uploaderName, style: Theme.of(context).textTheme.titleMedium),
+              Text(phone, style: const TextStyle(color: AppColors.textSecondary)),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  _ContactAction(
+                    icon: const Icon(Icons.call_rounded),
+                    label: 'Call',
+                    color: AppColors.primary,
+                    onTap: () => _launch(Uri(scheme: 'tel', path: phone)),
+                  ),
+                  _ContactAction(
+                    icon: const Icon(Icons.sms_rounded),
+                    label: 'SMS',
+                    color: AppColors.accent,
+                    onTap: () => _launch(Uri(scheme: 'sms', path: phone)),
+                  ),
+                  _ContactAction(
+                    icon: const FaIcon(FontAwesomeIcons.whatsapp),
+                    label: 'WhatsApp',
+                    color: const Color(0xFF25D366),
+                    onTap: () => _launch(
+                      Uri.parse('https://wa.me/${phone.replaceAll(RegExp(r'\D'), '')}'
+                          '?text=${Uri.encodeComponent('Hello, I am interested in "${_property.name}" on More Homes.')}'),
+                    ),
+                  ),
+                  _ContactAction(
+                    icon: const Icon(Icons.copy_rounded),
+                    label: 'Copy',
+                    color: AppColors.textSecondary,
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: phone));
+                      Navigator.pop(ctx);
+                      TopNotification.success(context, 'Phone number copied');
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _launch(Uri uri) async {
+    final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!ok && mounted) TopNotification.error(context, 'Could not open this app on your device');
+  }
+
+  Future<void> _sendMessage() async {
+    final message = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => const _MessageSheet(),
+    );
+    if (message == null || message.trim().isEmpty || !mounted) return;
+    final result = await context.read<FeedbackProvider>().send(propertyUuid: _property.uuid, message: message);
+    if (!mounted) return;
+    TopNotification.fromResult(context, result, successMessage: 'Message sent to the owner');
+  }
+
+  void _openMap() {
+    _launch(Uri.parse('https://www.google.com/maps/search/?api=1&query=${_property.latitude},${_property.longitude}'));
+  }
+
+  // ------------------------------------------------------------ owner actions
+
+  Future<void> _edit() async {
+    final updated = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(builder: (_) => UploadPropertyScreen(property: _property)),
+    );
+    if (updated == true) _load();
+  }
+
+  Future<void> _toggleBooked() async {
+    final result = await context.read<PropertyProvider>().toggleBooked(_property);
+    if (!mounted) return;
+    TopNotification.fromResult(context, result);
+    if (result.success) setState(() => _property = _property.copyWith(isBooked: !_property.isBooked));
+  }
+
+  static String _initials(String name) {
+    final parts = name.trim().split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
+    return parts.take(2).map((p) => p[0].toUpperCase()).join();
   }
 
   @override
-  void dispose() {
-    _commentController.dispose();
-    super.dispose();
-  }
+  Widget build(BuildContext context) {
+    final p = _property;
+    final images = p.images;
 
-  // Helper to safely try fetch property id (int) from model
-
-  void _callUser(String phone) async {
-    final uri = Uri.parse("tel:$phone");
-    await launchUrl(uri);
-  }
-
-  void _smsUser(String phone) async {
-    final uri = Uri.parse("sms:$phone");
-    await launchUrl(uri);
-  }
-
-  void _whatsappUser(String phone) async {
-    final cleanPhone = phone.replaceAll("+", "").replaceAll(" ", "");
-    final uri = Uri.parse("https://wa.me/$cleanPhone");
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
-  }
-
-  void _showUploaderDialog(BuildContext context) {
-    final property = widget.property;
-
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => DraggableScrollableSheet(
-        initialChildSize: 0.45,
-        minChildSize: 0.3,
-        maxChildSize: 0.7,
-        expand: false,
-        builder: (_, controller) => Container(
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-          ),
-          child: ListView(
-            controller: controller,
-            children: [
-              // HANDLE BAR
-              Center(
-                child: Container(
-                  width: 50,
-                  height: 5,
-                  margin: const EdgeInsets.only(bottom: 15),
-                  decoration: BoxDecoration(
-                    color: Colors.grey[300],
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                ),
-              ),
-
-              const Text(
-                "Contact Owner",
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-              ),
-
-              const SizedBox(height: 20),
-
-              _infoRow(Icons.person, property.uploaderName),
-              const SizedBox(height: 10),
-              _infoRow(Icons.phone, property.uploaderPhone),
-              const SizedBox(height: 10),
-              _infoRow(Icons.work, property.uploaderRole),
-
-              const SizedBox(height: 25),
-
-              // ACTION BUTTONS ROW
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  _actionButton(
-                    icon: const Icon(Icons.call),
-                    label: "Call",
-                    color: Colors.green,
-                    onTap: () => _callUser(property.uploaderPhone),
-                  ),
-                  _actionButton(
-                    icon: const Icon(Icons.chat),
-                    label: "SMS",
-                    color: Colors.blue,
-                    onTap: () => _smsUser(property.uploaderPhone),
-                  ),
-            _actionButton(
-            icon: FaIcon(
-              FontAwesomeIcons.whatsapp,
+    return Scaffold(
+      backgroundColor: AppColors.surface,
+      body: CustomScrollView(
+        slivers: [
+          SliverAppBar(
+            expandedHeight: 320,
+            pinned: true,
+            stretch: true,
+            backgroundColor: AppColors.surface,
+            leading: const Padding(padding: EdgeInsets.all(8), child: _CircleBack()),
+            actions: [
+              Padding(padding: const EdgeInsets.all(8), child: FavoriteButton(property: p)),
+            ],
+            flexibleSpace: FlexibleSpaceBar(
+              background: Hero(tag: 'property-${p.uuid}', child: _Gallery(images: images)),
             ),
-            label: "WhatsApp",
-            color: Colors.green.shade700,
-            onTap: () => _whatsappUser(property.uploaderPhone),
           ),
-                ],
-              ),
-
-              const SizedBox(height: 25),
-
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 120),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      StatusChip(p.category, color: AppColors.primary),
+                      const SizedBox(width: 8),
+                      StatusChip(p.type, color: AppColors.accent),
+                      const Spacer(),
+                      if (p.isBooked)
+                        const StatusChip('Booked', color: AppColors.danger)
+                      else
+                        const StatusChip('Available', color: AppColors.success),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Text(p.name, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 6),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(Icons.location_on_outlined, size: 18, color: AppColors.textSecondary),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          [p.address, p.locationLabel].where((e) => e.isNotEmpty).toSet().join(' · '),
+                          style: const TextStyle(color: AppColors.textSecondary),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  _Facts(property: p),
+                  const SizedBox(height: 20),
+                  _PriceCard(property: p),
+                  if (p.description.trim().isNotEmpty) ...[
+                    const _SectionTitle('About this place'),
+                    _ExpandableText(p.description),
+                  ],
+                  if (p.facilities.isNotEmpty) ...[
+                    const _SectionTitle('Facilities'),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: p.facilities
+                          .map(
+                            (f) => Chip(
+                              avatar: Icon(PropertyOptions.facilityIcon(f), size: 18, color: AppColors.primary),
+                              label: Text(f),
+                            ),
+                          )
+                          .toList(),
+                    ),
+                  ],
+                  if (p.hasLocation) ...[
+                    const _SectionTitle('Location'),
+                    Card(
+                      child: ListTile(
+                        leading: Container(
+                          width: 44,
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: AppColors.primarySoft,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: const Icon(Icons.map_rounded, color: AppColors.primary),
+                        ),
+                        title: const Text('Open in Maps', style: TextStyle(fontWeight: FontWeight.w600)),
+                        subtitle: Text(p.locationLabel),
+                        trailing: const Icon(Icons.open_in_new_rounded),
+                        onTap: _openMap,
+                      ),
+                    ),
+                  ],
+                  const _SectionTitle('Listed by'),
+                  Card(
+                    child: ListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                      leading: UserAvatar(url: p.uploaderImageUrl, initials: _initials(p.uploaderName)),
+                      title: Text(p.uploaderName, style: const TextStyle(fontWeight: FontWeight.w700)),
+                      subtitle: Text(
+                        p.uploaderRole.isEmpty ? 'Owner' : p.uploaderRole.split(',').first.trim().toUpperCase(),
+                        style: const TextStyle(fontSize: 12, letterSpacing: .5),
+                      ),
+                      trailing: p.isOwner
+                          ? null
+                          : IconButton.filledTonal(
+                              tooltip: 'Message owner',
+                              onPressed: _sendMessage,
+                              icon: const Icon(Icons.chat_bubble_outline_rounded),
+                            ),
                     ),
                   ),
-                  child: const Text(
-                    "Close",
-                    style: TextStyle(color: Colors.white),
-                  ),
-                ),
+                  if (p.isOwner) ...[
+                    _SectionTitle('Messages (${_messages.length})'),
+                    if (_messages.isEmpty)
+                      const Text('No messages yet.', style: TextStyle(color: AppColors.textSecondary))
+                    else
+                      ..._messages.map(
+                        (m) => ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: UserAvatar(initials: _initials(m.senderName), size: 38),
+                          title: Text(m.senderName, style: const TextStyle(fontWeight: FontWeight.w600)),
+                          subtitle: Text(m.message),
+                          trailing: Text(m.createdAtFormatted, style: const TextStyle(fontSize: 11)),
+                        ),
+                      ),
+                  ],
+                ],
               ),
-            ],
+            ),
           ),
-        ),
+        ],
+      ),
+      bottomNavigationBar: _BottomBar(
+        property: p,
+        loading: _checkingAccess,
+        onContact: _contactOwner,
+        onEdit: _edit,
+        onToggleBooked: _toggleBooked,
       ),
     );
-  }
-
-  Future<void> _handleContactOwner(
-  BuildContext context,
-  PropertyModel property,
-) async {
-  final authProvider = Provider.of<AuthProvider>(context, listen: false);
-
-  debugPrint("CONTACT BUTTON CLICKED");
-  debugPrint("AUTH STATUS: ${authProvider.isAuthenticated}");
-
-  // =========================
-  // 1. CHECK AUTH
-  // =========================
-  if (!authProvider.isAuthenticated) {
-    debugPrint("USER NOT AUTHENTICATED → OPEN LOGIN");
-
-    AppDialog.loginRequired(
-      context,
-      onLogin: () {
-        Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => LoginScreen()),
-        );
-      },
-    );
-    return;
-  }
-
-  try {
-    final service = PaymentService();
-
-    debugPrint("CALLING checkEligibility API...");
-
-    final response = await service.checkEligibility(
-      authProvider.accessToken!,
-    );
-
-    debugPrint("FULL RESPONSE: $response");
-
-    final Map<String, dynamic> data = Map<String, dynamic>.from(
-      response["data"] ?? {},
-    );
-
-    // =========================
-    // 2. SAFE PARSING
-    // =========================
-    final rawCanOpen = data["can_open_contact"];
-
-    final bool canOpen =
-        rawCanOpen == true ||
-        rawCanOpen == 1 ||
-        rawCanOpen.toString().toLowerCase() == "true" ||
-        rawCanOpen.toString() == "1";
-
-    final String path =
-        (data["path"] ?? "").toString().toLowerCase().trim();
-
-    debugPrint("PARSED DATA: $data");
-    debugPrint("canOpen = $canOpen");
-    debugPrint("path = $path");
-
-    // =========================
-    // 3. ALLOWED → OPEN CONTACT
-    // =========================
-    if (canOpen) {
-      debugPrint("ALLOW CONTACT ACCESS");
-      _showUploaderDialog(context);
-      return;
-    }
-
-    // =========================
-    // 4. BLOCKED → ROUTE BY STATE
-    // =========================
-    if (path.isEmpty) {
-      debugPrint("EMPTY PATH → SHOW ERROR");
-      AppDialog.error(context);
-      return;
-    }
-
-    // =========================
-    // 5. HANDLE SUBSCRIBE STATE
-    // =========================
-    if (path.contains("subscribe")) {
-      debugPrint("REDIRECT → PLANS SCREEN");
-
-      Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => const PlansScreen()),
-      );
-      return;
-    }
-
-    // =========================
-    // 6. HANDLE INVOICE STATE
-    // =========================
-    if (path.contains("invoice")) {
-      debugPrint("REDIRECT → INVOICE SCREEN");
-
-      Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => const InvoiceScreen()),
-      );
-      return;
-    }
-
-    // =========================
-    // 7. UNKNOWN STATE (SAFE FALLBACK)
-    // =========================
-    debugPrint("UNKNOWN PATH STATE: $path");
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text("You are not eligible to contact owner."),
-      ),
-    );
-  } catch (e, stackTrace) {
-    debugPrint("ERROR in _handleContactOwner: $e");
-    debugPrint(stackTrace.toString());
-
-    AppDialog.error(context);
   }
 }
 
-  Future<void> _sendMessage(
-    PropertyModel property,
-    BuildContext sheetContext,
-  ) async {
-    final message = _commentController.text.trim();
+class _CircleBack extends StatelessWidget {
+  const _CircleBack();
 
-    if (message.isEmpty) {
-      ScaffoldMessenger.of(sheetContext).showSnackBar(
-        const SnackBar(content: Text("Please write your comment")),
-      );
-      return;
-    }
-
-    final propertyUuid = property.uuid;
-    if (propertyUuid.isEmpty) {
-      debugPrint("Property UUID missing. Cannot send message.");
-      ScaffoldMessenger.of(sheetContext).showSnackBar(
-        const SnackBar(
-          content: Text("Unable to send message: property UUID missing"),
-        ),
-      );
-      return;
-    }
-
-    setState(() => isSending = true);
-
-    final token = Provider.of<AuthProvider>(context, listen: false).accessToken;
-    if (token == null) {
-      debugPrint("Auth token missing.");
-      setState(() => isSending = false);
-      ScaffoldMessenger.of(sheetContext).showSnackBar(
-        const SnackBar(content: Text("Please login to send messages.")),
-      );
-      return;
-    }
-
-    try {
-      final feedbackProvider = Provider.of<FeedbackProvider>(
-        context,
-        listen: false,
-      );
-
-      debugPrint("Sending message: $message to property UUID: $propertyUuid");
-
-      final result = await feedbackProvider.sendFeedbackWithProperty(
-        token: token,
-        message: message,
-        propertyUuid: propertyUuid,
-      );
-
-      setState(() => isSending = false);
-
-      if (result != null) {
-        final feedback = result["feedback"] as FeedbackModel;
-        final propertyInfo = result["property"] as MiniProperty?;
-
-        _commentController.clear();
-        // ignore: use_build_context_synchronously
-        Navigator.pop(sheetContext);
-
-        // ignore: use_build_context_synchronously
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              "Message sent to owner: ${propertyInfo?.title ?? 'Unknown Property'}",
-            ),
-          ),
-        );
-
-        debugPrint(
-          "Message sent successfully! Feedback UUID: ${feedback.uuid}",
-        );
-      } else {
-        ScaffoldMessenger.of(
-          sheetContext,
-        ).showSnackBar(const SnackBar(content: Text("Failed to send message")));
-        debugPrint("Failed to send message.");
-      }
-    } catch (e) {
-      debugPrint("Error sending message: $e");
-      setState(() => isSending = false);
-      ScaffoldMessenger.of(
-        // ignore: use_build_context_synchronously
-        sheetContext,
-      ).showSnackBar(SnackBar(content: Text("Error sending message: $e")));
-    }
-  }
-
-  void _openMessageBottomSheet(PropertyModel property) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) {
-        return AnimatedPadding(
-          duration: const Duration(milliseconds: 160),
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.of(ctx).viewInsets.bottom,
-          ),
-          child: DraggableScrollableSheet(
-            initialChildSize: 0.33,
-            minChildSize: 0.22,
-            maxChildSize: 0.9,
-            expand: false,
-            builder: (context, controller) {
-              return Container(
-                decoration: BoxDecoration(
-                  color: Theme.of(context).canvasColor,
-                  borderRadius: const BorderRadius.vertical(
-                    top: Radius.circular(20),
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black26,
-                      blurRadius: 12,
-                      offset: const Offset(0, -6),
-                    ),
-                  ],
-                ),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
-                child: Column(
-                  children: [
-                    // drag handle
-                    Container(
-                      width: 48,
-                      height: 6,
-                      decoration: BoxDecoration(
-                        color: Colors.grey[300],
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-
-                    // title + close button
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text(
-                          "Message Owner",
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                            color: AppColors.textPrimary,
-                          ),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.close),
-                          onPressed: () => Navigator.pop(context),
-                        ),
-                      ],
-                    ),
-
-                    const SizedBox(height: 8),
-
-                    Expanded(
-                      child: SingleChildScrollView(
-                        controller: controller,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            // property preview
-                            _buildPropertyPreview(property),
-                            const SizedBox(height: 14),
-
-                            // message field + submit button
-                            Card(
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              elevation: 0,
-                              color: Colors.grey[100],
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 10,
-                                ),
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    TextField(
-                                      controller: _commentController,
-                                      maxLines: 5,
-                                      textInputAction: TextInputAction.newline,
-                                      decoration: const InputDecoration(
-                                        hintText: "Write your comment...",
-                                        border: InputBorder.none,
-                                      ),
-                                    ),
-
-                                    const SizedBox(height: 16),
-
-                                    // CENTERED WIDE BUTTON
-                                    Center(
-                                      child: SizedBox(
-                                        width: 260,
-                                        height: 48,
-                                        child: ElevatedButton.icon(
-                                          icon: isSending
-                                              ? const SizedBox(
-                                                  width: 18,
-                                                  height: 18,
-                                                  child:
-                                                      CircularProgressIndicator(
-                                                        strokeWidth: 2,
-                                                        color: Colors.white,
-                                                      ),
-                                                )
-                                              : const Icon(
-                                                  Icons.send,
-                                                  color: Colors.white,
-                                                ),
-
-                                          label: Text(
-                                            isSending ? "Sending..." : "Send",
-                                            style: const TextStyle(
-                                              fontSize: 16,
-                                              fontWeight: FontWeight.bold,
-                                              color: Colors.white,
-                                            ),
-                                          ),
-
-                                          style: ElevatedButton.styleFrom(
-                                            backgroundColor: AppColors.primary,
-                                            foregroundColor: Colors.white,
-                                            shape: RoundedRectangleBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(12),
-                                            ),
-                                          ),
-
-                                          onPressed: isSending
-                                              ? null
-                                              : () => _sendMessage(
-                                                  property,
-                                                  context,
-                                                ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-
-                            const SizedBox(height: 14),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            },
-          ),
-        );
-      },
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.white.withValues(alpha: .92),
+      shape: const CircleBorder(),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: () => Navigator.maybePop(context),
+        child: const Icon(Icons.arrow_back_rounded, color: AppColors.textPrimary),
+      ),
     );
   }
+}
 
-  Widget _buildPropertyPreview(PropertyModel property) {
-    final firstImage =
-        (property.thumbnail != null && property.thumbnail!.isNotEmpty)
-        ? _fixImageUrl(property.thumbnail!)
-        : (property.images.isNotEmpty
-              ? _fixImageUrl(property.images.first)
-              : null);
+class _Gallery extends StatefulWidget {
+  const _Gallery({required this.images});
 
-    return Row(
-      children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(12),
-          child: firstImage != null
-              ? Image.network(
-                  firstImage,
-                  width: 84,
-                  height: 84,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => Container(
-                    color: Colors.grey.shade300,
-                    width: 84,
-                    height: 84,
-                    child: const Icon(Icons.broken_image),
-                  ),
-                )
-              : Container(
-                  width: 84,
-                  height: 84,
-                  color: Colors.grey.shade300,
-                  child: const Icon(Icons.image_not_supported),
-                ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                property.name,
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Icon(Icons.location_on, size: 14, color: AppColors.secondary),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      property.address,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 13),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Text(
-                property.price,
-                style: const TextStyle(
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.primary,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
+  final List<String> images;
+
+  @override
+  State<_Gallery> createState() => _GalleryState();
+}
+
+class _GalleryState extends State<_Gallery> {
+  int _index = 0;
+
+  void _openFullscreen(int initial) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => _FullscreenGallery(images: widget.images, initial: initial),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final property = widget.property;
-    final provider = Provider.of<PropertyProvider>(context);
-    final bool isFavorite = provider.isFavorite(property);
-    final size = MediaQuery.of(context).size;
-
-    final images = [
-      if (property.thumbnail != null && property.thumbnail!.isNotEmpty)
-        _fixImageUrl(property.thumbnail!),
-      ...property.images.map((img) => _fixImageUrl(img)),
-    ];
-
-    return Scaffold(
-      backgroundColor: AppColors.background,
-      appBar: AppBar(
-        backgroundColor: AppColors.primary,
-        iconTheme: const IconThemeData(color: Colors.white),
-        title: Text(
-          property.name,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(color: Colors.white),
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.info_outline),
-            onPressed: () => _handleContactOwner(context, property),
-          ),
-        ],
-      ),
-      body: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Carousel + page indicator
-            SizedBox(
-              height: size.height * 0.36,
-              child: Stack(
-                children: [
-                  PageView.builder(
-                    itemCount: images.length,
-                    onPageChanged: (idx) =>
-                        setState(() => _currentImageIndex = idx),
-                    itemBuilder: (_, i) {
-                      final url = images[i];
-                      if (url.startsWith('http')) {
-                        return Image.network(
-                          url,
-                          fit: BoxFit.cover,
-                          width: double.infinity,
-                          loadingBuilder: (_, child, progress) {
-                            if (progress == null) return child;
-                            return const Center(
-                              child: CircularProgressIndicator(),
-                            );
-                          },
-                          errorBuilder: (_, __, ___) => Container(
-                            color: Colors.grey.shade300,
-                            child: const Icon(Icons.broken_image),
-                          ),
-                        );
-                      } else {
-                        try {
-                          return Image.memory(
-                            base64Decode(url),
-                            fit: BoxFit.cover,
-                          );
-                        } catch (_) {
-                          return Container(
-                            color: Colors.grey.shade300,
-                            child: const Icon(Icons.broken_image),
-                          );
-                        }
-                      }
-                    },
-                  ),
-
-                  // top-right message FAB
-
-                  // page indicator bottom-left
-                  Positioned(
-                    bottom: 14,
-                    left: 14,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.black45,
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        '${_currentImageIndex + 1} / ${images.length}',
-                        style: const TextStyle(color: Colors.white),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-            // Details card
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // time + favorite
-                  Row(
-                    children: [
-                      const Icon(
-                        Icons.access_time,
-                        size: 16,
-                        color: Colors.grey,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        property.formattedUploadTime,
-                        style: const TextStyle(color: Colors.grey),
-                      ),
-                      const Spacer(),
-                      IconButton(
-                        icon: Icon(
-                          isFavorite ? Icons.favorite : Icons.favorite_border,
-                          color: isFavorite ? Colors.red : Colors.redAccent,
-                        ),
-                        onPressed: () => provider.toggleFavorite(property),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    property.name,
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                      color: AppColors.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      const Icon(
-                        Icons.location_on,
-                        size: 16,
-                        color: AppColors.secondary,
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          property.address,
-                          style: const TextStyle(
-                            color: AppColors.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-
-                  Wrap(
-                    spacing: 8,
-                    children: [
-                      Chip(
-                        backgroundColor:
-                            property.category.toLowerCase() == 'rent'
-                            ? AppColors.primary
-                            : Colors.green,
-                        label: Text(
-                          "For ${property.category}",
-                          style: const TextStyle(color: Colors.white),
-                        ),
-                      ),
-                      // Chip(
-                      //   backgroundColor: Colors.black87,
-                      //   label: Text(
-                      //     property.uploaderName,
-                      //     style: const TextStyle(color: Colors.white70),
-                      //   ),
-                      // ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-
-                  const Text(
-                    "Property Description",
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                      color: AppColors.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    _showFullDescription
-                        ? property.description
-                        : '${property.description.substring(0, property.description.length > 140 ? 140 : property.description.length)}${property.description.length > 140 ? '...' : ''}',
-                    style: const TextStyle(color: AppColors.textSecondary),
-                  ),
-                  if (property.description.length > 140)
-                    TextButton(
-                      onPressed: () => setState(
-                        () => _showFullDescription = !_showFullDescription,
-                      ),
-                      child: Text(
-                        _showFullDescription ? 'Read Less' : 'Read More',
-                        style: const TextStyle(
-                          color: AppColors.buttonSecondary,
-                        ),
-                      ),
-                    ),
-                  const SizedBox(height: 12),
-
-                  // ---------------- FACILITIES ----------------
-                  if (property.facilities.isNotEmpty) ...[
-                    const Text(
-                      "Facilities",
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold,
-                        color: AppColors.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: property.facilities.map((f) {
-                        return Chip(
-                          avatar: Icon(
-                            _getFacilityIcon(f),
-                            size: 16,
-                            color: Colors.white,
-                          ),
-                          label: Text(
-                            f,
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                          backgroundColor: AppColors.primary,
-                        );
-                      }).toList(),
-                    ),
-                    const SizedBox(height: 20),
-                  ],
-
-                  // ---------------- PRICE + COST SUMMARY + CONTACT OWNER ----------------
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(16),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.08),
-                          blurRadius: 16,
-                          offset: const Offset(0, 6),
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // -------- PRICE --------
-                        const Text(
-                          "Price",
-                          style: TextStyle(color: Colors.grey, fontSize: 13),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          NumberFormat.currency(
-                            symbol: "TZS ",
-                            decimalDigits: 0,
-                          ).format(
-                            double.tryParse(
-                                  property.price.replaceAll(',', ''),
-                                ) ??
-                                0,
-                          ),
-                          style: const TextStyle(
-                            fontSize: 22,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-
-                        // -------- EXTRA COSTS --------
-                        if (property.category.toLowerCase() == 'rent' &&
-                            property.propertyCosts.isNotEmpty) ...[
-                          const SizedBox(height: 16),
-                          const Divider(),
-
-                          const SizedBox(height: 10),
-                          const Text(
-                            "Extra costs",
-                            style: TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 15,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-
-                          Column(
-                            children: property.propertyCosts.map((cost) {
-                              IconData icon;
-                              switch (cost['name']!.toLowerCase()) {
-                                case 'umeme':
-                                  icon = Icons.electrical_services_outlined;
-                                  break;
-                                case 'ulinzi':
-                                  icon = Icons.security_outlined;
-                                  break;
-                                case 'maintenance':
-                                  icon = Icons.build_outlined;
-                                  break;
-                                default:
-                                  icon = Icons.attach_money;
-                              }
-
-                              return Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 6,
-                                ),
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      icon,
-                                      size: 18,
-                                      color: Colors.grey[700],
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Text(
-                                        cost['name']!,
-                                        style: const TextStyle(fontSize: 14),
-                                      ),
-                                    ),
-                                    Text(
-                                      NumberFormat.currency(
-                                        symbol: "TZS ",
-                                        decimalDigits: 0,
-                                      ).format(
-                                        double.tryParse(
-                                              cost['amount']
-                                                  .toString()
-                                                  .replaceAll(',', ''),
-                                            ) ??
-                                            0,
-                                      ),
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              );
-                            }).toList(),
-                          ),
-                        ],
-
-                        const SizedBox(height: 12),
-                        const Divider(),
-
-                        // -------- TOTAL --------
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text(
-                              "Total price",
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            Text(
-                              NumberFormat.currency(
-                                symbol: "TZS ",
-                                decimalDigits: 0,
-                              ).format(
-                                (double.tryParse(
-                                          property.price.replaceAll(',', ''),
-                                        ) ??
-                                        0) +
-                                    property.propertyCosts.fold<double>(
-                                      0,
-                                      (sum, e) =>
-                                          sum +
-                                          (double.tryParse(
-                                                (e['amount'] ?? '0')
-                                                    .toString()
-                                                    .replaceAll(',', ''),
-                                              ) ??
-                                              0),
-                                    ),
-                              ),
-                              style: const TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ],
-                        ),
-
-                        const SizedBox(height: 16),
-
-                        // -------- CONTACT OWNER --------
-                        SizedBox(
-                          width: double.infinity,
-                          height: 52,
-                          child: ElevatedButton(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: AppColors.primary,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              elevation: 0,
-                            ),
-                            onPressed: () =>
-                                _handleContactOwner(context, property),
-                            child: const Text(
-                              "Contact owner",
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 24),
-
-                  Consumer<FeedbackProvider>(
-                    builder: (context, provider, child) {
-                      if (provider.isPropertyFeedbackLoading) {
-                        return const Center(child: CircularProgressIndicator());
-                      }
-
-                      final comments = provider.propertyFeedbacks;
-
-                      if (comments.isEmpty) {
-                        return const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 16.0),
-                          child: Text(
-                            "No comments yet!",
-                            style: TextStyle(fontSize: 14, color: Colors.grey),
-                          ),
-                        );
-                      }
-
-                      // Local state for show more/less
-                      bool showAll = false;
-
-                      return StatefulBuilder(
-                        builder: (context, setState) {
-                          final visibleComments = showAll
-                              ? comments
-                              : [comments.first];
-
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text(
-                                "Comments",
-                                style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              const SizedBox(height: 12),
-                              ...visibleComments.map((fb) {
-                                return Padding(
-                                  padding: const EdgeInsets.only(bottom: 12),
-                                  child: Row(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      CircleAvatar(
-                                        radius: 20,
-                                        backgroundColor: Colors.green.shade400,
-                                        child: Text(
-                                          fb.senderName.isNotEmpty
-                                              ? fb.senderName[0].toUpperCase()
-                                              : 'U',
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              fb.senderName,
-                                              style: const TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 14,
-                                              ),
-                                            ),
-                                            const SizedBox(height: 4),
-                                            Text(
-                                              fb.message,
-                                              style: const TextStyle(
-                                                fontSize: 15,
-                                              ),
-                                            ),
-                                            const SizedBox(height: 6),
-                                            Text(
-                                              fb.createdAtFormatted,
-                                              style: TextStyle(
-                                                color: Colors.grey.shade600,
-                                                fontSize: 12,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              }).toList(),
-                              if (comments.length > 1)
-                                GestureDetector(
-                                  onTap: () {
-                                    setState(() {
-                                      showAll = !showAll;
-                                    });
-                                  },
-                                  child: Text(
-                                    showAll ? "Show less" : "Show more",
-                                    style: TextStyle(
-                                      color: AppColors.primary,
-                                      // fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          );
-                        },
-                      );
-                    },
-                  ),
-                  SizedBox(height: 40),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-
-      // Floating action (alternate quick open)
-      floatingActionButton: FloatingActionButton(
-        backgroundColor: AppColors.primary,
-        onPressed: () => _openMessageBottomSheet(property),
-        child: const Icon(Icons.chat_bubble_outline, color: Colors.white),
-      ),
-    );
-  }
-
-  Widget _infoRow(IconData icon, String text) {
-    return Row(
+    if (widget.images.isEmpty) return const AppImage(null);
+    return Stack(
+      fit: StackFit.expand,
       children: [
-        Icon(icon, color: AppColors.primary),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(
-            text,
-            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+        PageView.builder(
+          itemCount: widget.images.length,
+          onPageChanged: (i) => setState(() => _index = i),
+          itemBuilder: (_, i) => GestureDetector(
+            onTap: () => _openFullscreen(i),
+            child: AppImage(widget.images[i]),
+          ),
+        ),
+        Positioned(
+          right: 16,
+          bottom: 16,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(20)),
+            child: Text(
+              '${_index + 1} / ${widget.images.length}',
+              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 12),
+            ),
           ),
         ),
       ],
     );
   }
+}
 
-  Widget _actionButton({
-    required Widget icon,
-    required String label,
-    required Color color,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
+class _FullscreenGallery extends StatelessWidget {
+  const _FullscreenGallery({required this.images, required this.initial});
+
+  final List<String> images;
+  final int initial;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(backgroundColor: Colors.black, foregroundColor: Colors.white),
+      body: PageView.builder(
+        controller: PageController(initialPage: initial),
+        itemCount: images.length,
+        itemBuilder: (_, i) => InteractiveViewer(child: Center(child: AppImage(images[i], fit: BoxFit.contain))),
+      ),
+    );
+  }
+}
+
+class _Facts extends StatelessWidget {
+  const _Facts({required this.property});
+
+  final PropertyModel property;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget fact(IconData icon, String label, String value) => Expanded(
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            decoration: BoxDecoration(color: AppColors.background, borderRadius: BorderRadius.circular(14)),
+            child: Column(
+              children: [
+                Icon(icon, color: AppColors.primary, size: 22),
+                const SizedBox(height: 6),
+                Text(value, style: const TextStyle(fontWeight: FontWeight.w700)),
+                Text(label, style: const TextStyle(color: AppColors.textSecondary, fontSize: 11)),
+              ],
+            ),
+          ),
+        );
+
+    return Row(
+      children: [
+        fact(PropertyOptions.typeIcons[property.type] ?? Icons.home_rounded, 'Type', property.type),
+        const SizedBox(width: 10),
+        fact(Icons.visibility_outlined, 'Views', '${property.viewCount}'),
+        const SizedBox(width: 10),
+        fact(Icons.calendar_today_outlined, 'Listed', Fmt.date(property.createdAt)),
+      ],
+    );
+  }
+}
+
+class _PriceCard extends StatelessWidget {
+  const _PriceCard({required this.property});
+
+  final PropertyModel property;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = property;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.primarySoft,
+        borderRadius: BorderRadius.circular(18),
+      ),
       child: Column(
         children: [
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: color.withOpacity(0.1),
-              shape: BoxShape.circle,
-            ),
-            child: icon,
-          ),
-          const SizedBox(height: 6),
-          Text(label, style: const TextStyle(fontSize: 12)),
+          _row('${p.category == 'Sale' ? 'Price' : 'Rent'}${Fmt.period(p.category)}', Fmt.money(p.price)),
+          ...p.costs.map((c) => _row(c.name, Fmt.money(c.amount))),
+          if (p.costs.isNotEmpty) ...[
+            const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Divider()),
+            _row('Total', Fmt.money(p.totalCost), bold: true),
+          ],
         ],
       ),
+    );
+  }
+
+  Widget _row(String label, String value, {bool bold = false}) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(
+                  color: bold ? AppColors.textPrimary : AppColors.textSecondary,
+                  fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
+                ),
+              ),
+            ),
+            Text(
+              value,
+              style: TextStyle(
+                fontWeight: bold ? FontWeight.w800 : FontWeight.w600,
+                color: bold ? AppColors.primary : AppColors.textPrimary,
+                fontSize: bold ? 16 : 14,
+              ),
+            ),
+          ],
+        ),
+      );
+}
+
+class _SectionTitle extends StatelessWidget {
+  const _SectionTitle(this.title);
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.only(top: 26, bottom: 12),
+        child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+      );
+}
+
+class _ExpandableText extends StatefulWidget {
+  const _ExpandableText(this.text);
+
+  final String text;
+
+  @override
+  State<_ExpandableText> createState() => _ExpandableTextState();
+}
+
+class _ExpandableTextState extends State<_ExpandableText> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final long = widget.text.length > 220;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          child: Text(
+            widget.text,
+            maxLines: _expanded || !long ? null : 4,
+            overflow: _expanded || !long ? null : TextOverflow.ellipsis,
+            style: const TextStyle(color: AppColors.textSecondary, height: 1.55),
+          ),
+        ),
+        if (long)
+          GestureDetector(
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                _expanded ? 'Show less' : 'Read more',
+                style: const TextStyle(color: AppColors.primary, fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _ContactAction extends StatelessWidget {
+  const _ContactAction({required this.icon, required this.label, required this.color, required this.onTap});
+
+  final Widget icon;
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(
+            children: [
+              Container(
+                width: 56,
+                height: 56,
+                decoration: BoxDecoration(color: color.withValues(alpha: .12), shape: BoxShape.circle),
+                child: IconTheme(data: IconThemeData(color: color), child: Center(child: icon)),
+              ),
+              const SizedBox(height: 6),
+              Text(label, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MessageSheet extends StatefulWidget {
+  const _MessageSheet();
+
+  @override
+  State<_MessageSheet> createState() => _MessageSheetState();
+}
+
+class _MessageSheetState extends State<_MessageSheet> {
+  final _text = TextEditingController();
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(20, 0, 20, MediaQuery.viewInsetsOf(context).bottom + 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('Message the owner', style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 6),
+          const Text(
+            'Ask about availability, viewing times or the price.',
+            style: TextStyle(color: AppColors.textSecondary),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _text,
+            autofocus: true,
+            minLines: 3,
+            maxLines: 6,
+            maxLength: 500,
+            textCapitalization: TextCapitalization.sentences,
+            decoration: const InputDecoration(hintText: 'Hi, is this place still available?'),
+          ),
+          const SizedBox(height: 8),
+          FilledButton.icon(
+            icon: const Icon(Icons.send_rounded, size: 18),
+            label: const Text('Send message'),
+            onPressed: () => Navigator.pop(context, _text.text),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _BottomBar extends StatelessWidget {
+  const _BottomBar({
+    required this.property,
+    required this.loading,
+    required this.onContact,
+    required this.onEdit,
+    required this.onToggleBooked,
+  });
+
+  final PropertyModel property;
+  final bool loading;
+  final VoidCallback onContact;
+  final VoidCallback onEdit;
+  final VoidCallback onToggleBooked;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = property;
+    return Container(
+      padding: EdgeInsets.fromLTRB(20, 12, 20, 12 + MediaQuery.paddingOf(context).bottom),
+      decoration: const BoxDecoration(
+        color: AppColors.surface,
+        boxShadow: [BoxShadow(color: Color(0x14000000), blurRadius: 16, offset: Offset(0, -4))],
+      ),
+      child: p.isOwner
+          ? Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: onToggleBooked,
+                    icon: Icon(p.isBooked ? Icons.lock_open_rounded : Icons.event_available_rounded),
+                    label: Text(p.isBooked ? 'Mark available' : 'Mark booked'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: onEdit,
+                    icon: const Icon(Icons.edit_rounded),
+                    label: const Text('Edit'),
+                  ),
+                ),
+              ],
+            )
+          : Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        Fmt.money(p.costs.isEmpty ? p.price : p.totalCost),
+                        style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppColors.primary),
+                      ),
+                      Text(
+                        p.costs.isEmpty ? Fmt.period(p.category).replaceFirst('/', 'per ') : 'total incl. costs',
+                        style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                SizedBox(
+                  width: 180,
+                  child: FilledButton.icon(
+                    onPressed: loading || p.isBooked ? null : onContact,
+                    icon: loading
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                          )
+                        : const Icon(Icons.call_rounded),
+                    label: Text(p.isBooked ? 'Booked' : 'Contact owner'),
+                  ),
+                ),
+              ],
+            ),
     );
   }
 }

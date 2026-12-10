@@ -1,402 +1,247 @@
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
-import 'package:morehomesapp/models/property_model.dart';
-import 'package:morehomesapp/providers/auth_providers.dart';
-import 'package:morehomesapp/providers/property_provider.dart';
-import 'package:morehomesapp/theme/app_color.dart';
-import 'package:morehomesapp/view/add_property_screen.dart';
-import 'package:morehomesapp/view/edit_property.dart';
-import 'package:morehomesapp/view/property_details_screen.dart';
 import 'package:provider/provider.dart';
 
+import '../core/app_dialog.dart';
+import '../models/property_model.dart';
+import '../providers/property_provider.dart';
+import '../theme/app_color.dart';
+import '../widget/property_card.dart';
+import '../widget/skeleton.dart';
+import '../widget/state_views.dart';
+import '../widget/top_notification.dart';
+import 'add_property_screen.dart';
+
+/// Owner's listings with stats, status filter and quick actions.
 class MyPropertiesScreen extends StatefulWidget {
-  const MyPropertiesScreen({super.key});
+  const MyPropertiesScreen({super.key, this.standalone = false});
+
+  /// True when pushed as its own route (shows a back button).
+  final bool standalone;
 
   @override
   State<MyPropertiesScreen> createState() => _MyPropertiesScreenState();
 }
 
 class _MyPropertiesScreenState extends State<MyPropertiesScreen> {
-  final TextEditingController _searchController = TextEditingController();
-  List<PropertyModel> _filteredProperties = [];
+  final _scroll = ScrollController();
 
-  /// Backend host and port
-  final String _baseUrl = 'https://morehomes.co.tz';
-  String fixImageUrl(String url) {
-    if (url.startsWith('http')) return url;
-    return '$_baseUrl/$url'.replaceAll('//', '/');
-  }
+  PropertyProvider get _provider => context.read<PropertyProvider>();
 
   @override
   void initState() {
     super.initState();
-    _searchController.addListener(_filterProperties);
-    _loadProperties();
+    _scroll.addListener(() {
+      if (_scroll.position.extentAfter < 500) _provider.mine.loadMore();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _provider.loadMine());
   }
 
   @override
   void dispose() {
-    _searchController.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
-  /// Load uploader properties and print debug info
-  Future<void> _loadProperties() async {
-    final authProvider = Provider.of<AuthProvider>(context, listen: false);
-    final propertyProvider = Provider.of<PropertyProvider>(
-      context,
-      listen: false,
-    );
-    final token = authProvider.accessToken;
-
-    if (token != null) {
-      await propertyProvider.fetchUploaderProperties(token);
-
-      setState(() {
-        _filteredProperties = List.from(propertyProvider.properties);
-      });
-
-      // DEBUG: print loaded properties
-      debugPrint('===== Loaded Properties =====');
-      for (var p in _filteredProperties) {
-        final firstImage = p.images.isNotEmpty
-            ? fixImageUrl(p.images.first)
-            : "None";
-        debugPrint(
-          'Name: ${p.name}, UUID: ${p.uuid}, Images: ${p.images.length}, First Image: $firstImage',
-        );
-      }
-      debugPrint('===== End of Properties =====');
-    }
+  Future<void> _add() async {
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => const UploadPropertyScreen()));
   }
 
-  /// Filter properties by search query
-  void _filterProperties() {
-    final query = _searchController.text.toLowerCase();
-    final propertyProvider = Provider.of<PropertyProvider>(
-      context,
-      listen: false,
-    );
-
-    setState(() {
-      if (query.isEmpty) {
-        _filteredProperties = List.from(propertyProvider.properties);
-      } else {
-        _filteredProperties = propertyProvider.properties.where((p) {
-          return p.name.toLowerCase().contains(query) ||
-              p.address.toLowerCase().contains(query) ||
-              p.category.toLowerCase().contains(query);
-        }).toList();
-      }
-    });
+  Future<void> _edit(PropertyModel p) async {
+    // The list item may be a summary; the edit form needs the full record.
+    final full = await _provider.fetchDetail(p.uuid) ?? p;
+    if (!mounted) return;
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => UploadPropertyScreen(property: full)));
   }
 
-  /// Confirm delete dialog
-  void _confirmDelete(String uuid) {
-    showDialog(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Delete Property'),
-        content: const Text('Are you sure you want to delete this property?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () async {
-              Navigator.pop(context);
-              await _deleteProperty(uuid);
-            },
-            child: const Text('Delete', style: TextStyle(color: Colors.red)),
-          ),
-        ],
-      ),
+  Future<void> _delete(PropertyModel p) async {
+    final ok = await AppDialog.confirm(
+      context,
+      title: 'Delete property?',
+      message: '"${p.name}" will be removed from More Homes. This cannot be undone.',
+      confirmText: 'Delete',
+      icon: Icons.delete_outline_rounded,
+      destructive: true,
     );
+    if (!ok || !mounted) return;
+    final result = await _provider.deleteProperty(p.uuid);
+    if (mounted) TopNotification.fromResult(context, result, successMessage: 'Property deleted');
   }
 
-  /// Delete property
-  Future<void> _deleteProperty(String uuid) async {
-    final authProvider = Provider.of<AuthProvider>(context, listen: false);
-    final propertyProvider = Provider.of<PropertyProvider>(
-      context,
-      listen: false,
-    );
-    final token = authProvider.accessToken;
-
-    if (token == null) return;
-
-    final success = await propertyProvider.deleteProperty(token, uuid);
-    if (success) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Deleted successfully'),
-          backgroundColor: AppColors.primary,
-        ),
-      );
-      _loadProperties();
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Failed to delete'),
-          backgroundColor: Colors.red,
-        ),
-      );
-    }
+  Future<void> _toggle(PropertyModel p) async {
+    final result = await _provider.toggleBooked(p);
+    if (mounted) TopNotification.fromResult(context, result);
   }
 
   @override
   Widget build(BuildContext context) {
-    final propertyProvider = Provider.of<PropertyProvider>(context);
+    final provider = context.watch<PropertyProvider>();
+    final list = provider.mine;
+    final s = provider.summary;
 
     return Scaffold(
-      backgroundColor: Colors.grey[100],
       appBar: AppBar(
-        backgroundColor: AppColors.primary,
-        centerTitle: true,
-        elevation: 0,
-        title: const Text(
-          'My Posted Properties',
-          style: TextStyle(color: Colors.white),
-        ),
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back, color: Colors.white),
-          onPressed: () => Navigator.pop(context),
-        ),
+        automaticallyImplyLeading: widget.standalone,
+        title: const Text('My listings'),
       ),
-      body: propertyProvider.isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : _filteredProperties.isEmpty
-          ? _emptyState()
-          : Column(
-              children: [
-                _buildSearchBar(),
-                Expanded(
-                  child: ListView.builder(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    itemCount: _filteredProperties.length,
-                    itemBuilder: (context, index) {
-                      final property = _filteredProperties[index];
-                      return _buildPropertyCard(property, index);
-                    },
-                  ),
-                ),
-              ],
-            ),
-    );
-  }
-
-  /// Search bar
-  Widget _buildSearchBar() {
-    return Padding(
-      padding: const EdgeInsets.all(16),
-      child: TextField(
-        controller: _searchController,
-        decoration: InputDecoration(
-          hintText: 'Search your properties...',
-          prefixIcon: const Icon(Icons.search),
-          filled: true,
-          fillColor: Colors.grey[200],
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: BorderSide.none,
-          ),
-        ),
+      floatingActionButton: FloatingActionButton.extended(
+        heroTag: 'add-property',
+        onPressed: _add,
+        icon: const Icon(Icons.add_home_rounded),
+        label: const Text('Add property'),
       ),
-    );
-  }
-
-  /// Property card with fixed image URLs & debug prints
-  Widget _buildPropertyCard(PropertyModel property, int index) {
-    final imageUrl = property.images.isNotEmpty
-        ? fixImageUrl(property.images.first)
-        : null;
-
-    // Clickable Image Widget
-    final imageWidget = imageUrl != null
-        ? GestureDetector(
-            onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => PropertyDetailScreen(property: property),
-                ),
-              );
-            },
-            child: Image.network(
-              imageUrl,
-              fit: BoxFit.cover,
-              width: double.infinity,
-              height: 180,
-              loadingBuilder: (context, child, progress) {
-                if (progress == null) return child;
-                return SizedBox(
-                  height: 180,
-                  child: Center(
-                    child: CircularProgressIndicator(
-                      value: progress.expectedTotalBytes != null
-                          ? progress.cumulativeBytesLoaded /
-                                progress.expectedTotalBytes!
-                          : null,
-                    ),
-                  ),
-                );
-              },
-              errorBuilder: (context, error, stackTrace) {
-                debugPrint(
-                  'Image failed to load for property ${property.uuid}: $error',
-                );
-                return Container(
-                  height: 180,
-                  color: Colors.grey[200],
-                  child: const Icon(Icons.broken_image, size: 50),
-                );
-              },
-            ),
-          )
-        : GestureDetector(
-            onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => PropertyDetailScreen(property: property),
-                ),
-              );
-            },
-            child: Container(
-              height: 180,
-              color: Colors.grey[200],
-              child: const Icon(Icons.image_not_supported, size: 50),
-            ),
-          );
-
-    debugPrint('Rendering property #$index: ${property.name}');
-    debugPrint(
-      'Images count: ${property.images.length}, first: ${imageUrl ?? "None"}',
-    );
-
-    return Card(
-      margin: const EdgeInsets.only(bottom: 16),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          ClipRRect(
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(12)),
-            child: imageWidget,
-          ),
-
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  property.name,
-                  style: const TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-
-                const SizedBox(height: 4),
-
-                Row(
+      body: RefreshIndicator(
+        onRefresh: provider.loadMine,
+        child: CustomScrollView(
+          controller: _scroll,
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
+              sliver: SliverToBoxAdapter(
+                child: Row(
                   children: [
-                    const Icon(Icons.location_on, size: 16, color: Colors.grey),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        property.address,
-                        style: TextStyle(color: Colors.grey[600]),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
+                    _Stat('Total', s.total, Icons.home_work_rounded, AppColors.primary),
+                    const SizedBox(width: 10),
+                    _Stat('Booked', s.booked, Icons.event_available_rounded, AppColors.danger),
+                    const SizedBox(width: 10),
+                    _Stat('Views', s.views, Icons.visibility_rounded, AppColors.accent),
                   ],
                 ),
-
-                const SizedBox(height: 6),
-
-                Text(
-                  'Tsh ${NumberFormat('#,##0').format(double.tryParse(property.price) ?? 0)}',
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                    color: AppColors.primary,
-                  ),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: SegmentedButton<String?>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(value: null, label: Text('All')),
+                    ButtonSegment(value: 'available', label: Text('Available')),
+                    ButtonSegment(value: 'booked', label: Text('Booked')),
+                  ],
+                  selected: {provider.myStatus},
+                  onSelectionChanged: (v) => provider.loadMine(status: v.first, keepStatus: false),
                 ),
-
-                const SizedBox(height: 4),
-
-                Text(
-                  property.formattedUploadTime,
-                  style: const TextStyle(color: Colors.grey, fontSize: 12),
+              ),
+            ),
+            if (list.initialLoading)
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                sliver: SliverList.builder(itemCount: 5, itemBuilder: (_, _) => const ListTileSkeleton()),
+              )
+            else if (list.error != null && list.isEmpty)
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: ErrorView(message: list.error!, onRetry: provider.loadMine),
+              )
+            else if (list.isEmpty)
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: EmptyView(
+                  icon: Icons.add_home_work_outlined,
+                  title: provider.myStatus == null ? 'No listings yet' : 'Nothing here',
+                  message: provider.myStatus == null ? 'List your first property and start receiving tenants.' : null,
+                  actionLabel: provider.myStatus == null ? 'Add property' : null,
+                  onAction: _add,
                 ),
-
-                const SizedBox(height: 10),
-
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        icon: const Icon(Icons.edit),
-                        label: const Text('Edit'),
-                        onPressed: () async {
-                          final updated = await Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) =>
-                                  EditPropertyScreen(property: property),
-                            ),
-                          );
-
-                          if (updated == true) {
-                            _loadProperties(); // 🔄 refresh WITHOUT leaving screen
+              )
+            else
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 100),
+                sliver: SliverList.separated(
+                  itemCount: list.items.length + (list.hasMore ? 1 : 0),
+                  separatorBuilder: (_, _) => const SizedBox(height: 12),
+                  itemBuilder: (_, i) {
+                    if (i >= list.items.length) return const LoadMoreIndicator();
+                    final p = list.items[i];
+                    return PropertyTile(
+                      property: p,
+                      trailing: PopupMenuButton<String>(
+                        onSelected: (action) {
+                          switch (action) {
+                            case 'edit':
+                              _edit(p);
+                            case 'toggle':
+                              _toggle(p);
+                            case 'delete':
+                              _delete(p);
                           }
                         },
+                        itemBuilder: (_) => [
+                          const PopupMenuItem(
+                            value: 'edit',
+                            child: ListTile(leading: Icon(Icons.edit_outlined), title: Text('Edit')),
+                          ),
+                          PopupMenuItem(
+                            value: 'toggle',
+                            child: ListTile(
+                              leading: Icon(p.isBooked ? Icons.lock_open_rounded : Icons.event_available_outlined),
+                              title: Text(p.isBooked ? 'Mark available' : 'Mark booked'),
+                            ),
+                          ),
+                          const PopupMenuItem(
+                            value: 'delete',
+                            child: ListTile(
+                              leading: Icon(Icons.delete_outline_rounded, color: AppColors.danger),
+                              title: Text('Delete', style: TextStyle(color: AppColors.danger)),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-
-                    const SizedBox(width: 8),
-                    IconButton(
-                      icon: const Icon(Icons.delete_outline, color: Colors.red),
-                      onPressed: () => _confirmDelete(property.uuid),
-                    ),
-                  ],
+                      footer: Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: Row(
+                          children: [
+                            StatusChip(
+                              p.isBooked ? 'Booked' : 'Available',
+                              color: p.isBooked ? AppColors.danger : AppColors.success,
+                            ),
+                            const Spacer(),
+                            const Icon(Icons.visibility_outlined, size: 16, color: AppColors.textSecondary),
+                            const SizedBox(width: 4),
+                            Text('${p.viewCount} views', style: const TextStyle(color: AppColors.textSecondary)),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
                 ),
-                const SizedBox(height: 15),
-              ],
-            ),
-          ),
-        ],
+              ),
+          ],
+        ),
       ),
     );
   }
+}
 
-  /// Empty state
-  Widget _emptyState() {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const Icon(Icons.info_outline, color: Colors.grey, size: 50),
-          const SizedBox(height: 10),
-          const Text(
-            'You have not posted any properties yet.',
-            textAlign: TextAlign.center,
+class _Stat extends StatelessWidget {
+  const _Stat(this.label, this.value, this.icon, this.color);
+
+  final String label;
+  final int value;
+  final IconData icon;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, color: color, size: 22),
+              const SizedBox(height: 10),
+              TweenAnimationBuilder<int>(
+                tween: IntTween(begin: 0, end: value),
+                duration: const Duration(milliseconds: 600),
+                builder: (_, v, _) => Text('$v', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+              ),
+              Text(label, style: const TextStyle(color: AppColors.textSecondary, fontSize: 12)),
+            ],
           ),
-          const SizedBox(height: 20),
-          ElevatedButton(
-            onPressed: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const UploadPropertyScreen()),
-            ),
-            child: const Text('Post New Property'),
-          ),
-        ],
+        ),
       ),
     );
   }

@@ -1,207 +1,77 @@
-import 'dart:convert';
-import 'package:http/http.dart' as http;
-import 'package:morehomesapp/config/backend_apis.dart';
-import 'package:morehomesapp/models/plans_model.dart';
+import '../config/backend_apis.dart';
+import '../core/network/api_client.dart';
+import '../core/network/api_result.dart';
+import '../models/invoice_model.dart';
+import '../models/plans_model.dart';
+
+/// Result of `check-eligibility`: what to do when the user taps "contact owner".
+enum ContactAccess { allowed, needsPlan, needsPayment, error }
+
+class EligibilityResult {
+  final ContactAccess access;
+  final String message;
+
+  const EligibilityResult(this.access, this.message);
+}
+
+class SubscriptionStatus {
+  final bool paymentModeOn;
+  final SubscriptionModel? subscription;
+  final InvoiceModel? pendingInvoice;
+
+  const SubscriptionStatus({required this.paymentModeOn, this.subscription, this.pendingInvoice});
+}
 
 class PaymentService {
-  final http.Client _client = http.Client();
+  final ApiClient _api = ApiClient.instance;
 
-  // =========================
-  // SAFE JSON PARSER
-  // =========================
-  Map<String, dynamic> _parseResponse(http.Response res) {
-    try {
-      return jsonDecode(res.body);
-    } catch (_) {
-      return {};
-    }
+  Future<List<PlanModel>> getPlans() async {
+    final result = await _api.get(ApiConstants.plans);
+    if (!result.success) throw Exception(result.message);
+    return result.dataList.map(PlanModel.fromJson).toList();
   }
 
-  String _getMessage(Map<String, dynamic> body) {
-    return (body["detail"] ?? body["message"] ?? "").toString();
-  }
-
-  // =========================
-  // GET PLANS
-  // =========================
-  Future<List<PlanModel>> getPlans(String token) async {
-    final res = await _client.get(
-      Uri.parse(ApiConstants.plans),
-      headers: {
-        "Authorization": "Bearer $token",
-        "Accept": "application/json",
-      },
+  Future<SubscriptionStatus?> mySubscription() async {
+    final result = await _api.get(ApiConstants.mySubscription);
+    final data = result.dataMap;
+    if (!result.success || data == null) return null;
+    return SubscriptionStatus(
+      paymentModeOn: data['payment_mode_on'] ?? true,
+      subscription: data['subscription'] is Map<String, dynamic>
+          ? SubscriptionModel.fromJson(data['subscription'])
+          : null,
+      pendingInvoice: data['pending_invoice'] is Map<String, dynamic>
+          ? InvoiceModel.fromJson(data['pending_invoice'])
+          : null,
     );
-
-    final body = _parseResponse(res);
-
-    if (res.statusCode != 200) {
-      throw Exception(_getMessage(body).isNotEmpty
-          ? _getMessage(body)
-          : "Failed to load plans");
-    }
-
-    final List list = body["data"] ?? [];
-
-    return list.map((e) => PlanModel.fromJson(e)).toList();
   }
 
-  // =========================
-  // CHECK ELIGIBILITY
-  // =========================
-  Future<Map<String, dynamic>> checkEligibility(String token) async {
-    final res = await _client.get(
-      Uri.parse(ApiConstants.checkEligibility),
-      headers: {
-        "Authorization": "Bearer $token",
-        "Accept": "application/json",
-      },
-    );
-
-    final body = _parseResponse(res);
-
-    return {
-      "success": res.statusCode == 200,
-      "status": res.statusCode,
-      "data": body,
-      "message": _getMessage(body),
-    };
+  Future<EligibilityResult> checkEligibility() async {
+    final result = await _api.get(ApiConstants.checkEligibility);
+    final json = result.json;
+    if (result.isNetworkError) return EligibilityResult(ContactAccess.error, result.message);
+    if (json['can_open_contact'] == true) return const EligibilityResult(ContactAccess.allowed, '');
+    final path = (json['path'] ?? '').toString();
+    if (path == 'invoice') return EligibilityResult(ContactAccess.needsPayment, result.message);
+    if (path == 'subscribe') return EligibilityResult(ContactAccess.needsPlan, result.message);
+    return EligibilityResult(ContactAccess.error, result.message);
   }
 
-  // =========================
-  // SUBSCRIBE
-  // =========================
-  Future<Map<String, dynamic>> subscribe({
-    required String token,
-    required String planUuid,
-  }) async {
-    final res = await _client.post(
-      Uri.parse(ApiConstants.subscribe(planUuid)),
-      headers: {
-        "Authorization": "Bearer $token",
-        "Accept": "application/json",
-      },
-    );
+  /// 201 -> subscribed, invoice is being generated. 400 with "active subscription" -> go to invoices.
+  Future<ApiResult> subscribe(String planUuid) => _api.post(ApiConstants.subscribe(planUuid));
 
-    final body = _parseResponse(res);
+  Future<ApiResult> changePlan(String planUuid) => _api.post(ApiConstants.changePlan(planUuid));
 
-    final int statusCode = body["status_code"] ?? res.statusCode;
-    final String message = _getMessage(body).toLowerCase();
+  Future<PageResult<InvoiceModel>> invoices({int page = 1, String? status}) =>
+      _api.page(ApiConstants.myInvoices, InvoiceModel.fromJson, page: page, query: {'status': status});
 
- 
-    if (res.statusCode == 200 && statusCode == 200) {
-      return {
-        "success": true,
-        "invoice_uuid": body["invoice_uuid"] ?? body["data"]?["uuid"],
-        "message": message,
-        "data": body,
-      };
-    }
-
-
-    if (message.contains("active subscription")) {
-      return {
-        "success": false,
-        "already_subscribed": true,
-        "message": message,
-        "data": body,
-      };
-    }
-
-
-    if (message.contains("invoice cancelled")) {
-      return {
-        "success": false,
-        "cancelled": true,
-        "message": message,
-        "data": body,
-      };
-    }
-
-
-    return {
-      "success": false,
-      "message": message.isNotEmpty ? message : "Subscription failed",
-      "data": body,
-    };
+  Future<InvoiceModel?> invoice(String uuid) async {
+    final result = await _api.get(ApiConstants.invoiceDetail(uuid));
+    final data = result.dataMap;
+    return result.success && data != null ? InvoiceModel.fromJson(data) : null;
   }
 
-  // =========================
-  // GET INVOICE DETAIL
-  // =========================
-  Future<Map<String, dynamic>> getInvoice(
-    String token,
-    String invoiceUuid,
-  ) async {
-    final res = await _client.get(
-      Uri.parse(ApiConstants.invoiceDetail(invoiceUuid)),
-      headers: {
-        "Authorization": "Bearer $token",
-        "Accept": "application/json",
-      },
-    );
-
-    final body = _parseResponse(res);
-
-    if (res.statusCode != 200) {
-      throw Exception(_getMessage(body).isNotEmpty
-          ? _getMessage(body)
-          : "Failed to load invoice");
-    }
-
-    return body;
-  }
-
-  // =========================
-  // MAKE PAYMENT
-  // =========================
-  Future<Map<String, dynamic>> makePayment({
-    required String token,
-    required String invoiceUuid,
-    required String phone,
-  }) async {
-    final res = await _client.post(
-      Uri.parse(ApiConstants.makePayment(invoiceUuid)),
-      headers: {
-        "Authorization": "Bearer $token",
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-      },
-      body: jsonEncode({"phone": phone}),
-    );
-
-    final body = _parseResponse(res);
-    final String message = _getMessage(body).toLowerCase();
-
-    
-    if (res.statusCode == 200 || res.statusCode == 201) {
-      return {
-        "success": true,
-        "message": message,
-        "data": body,
-      };
-    }
-
-
-    if (message.contains("invoice cancelled")) {
-      return {
-        "success": false,
-        "cancelled": true,
-        "message": message,
-        "data": body,
-      };
-    }
-
- 
-    return {
-      "success": false,
-      "message": message.isNotEmpty ? message : "Payment failed",
-      "data": body,
-    };
-  }
-
-
-  void dispose() {
-    _client.close();
-  }
+  /// Sends an STK push to [phone] (2557XXXXXXXX).
+  Future<ApiResult> pay(String invoiceUuid, String phone) =>
+      _api.post(ApiConstants.makePayment(invoiceUuid), body: {'phone_number': phone});
 }

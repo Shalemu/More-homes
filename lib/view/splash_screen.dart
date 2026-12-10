@@ -8,7 +8,8 @@ import 'package:morehomesapp/view/home_screen.dart';
 import 'package:morehomesapp/view/login_screen.dart';
 import 'package:morehomesapp/view/onboarding_screen.dart';
 import 'package:morehomesapp/utils/app_session.dart';
-import 'package:morehomesapp/services/version_service.dart';
+import 'package:morehomesapp/core/updates/update_guard.dart';
+import 'package:morehomesapp/core/updates/version_service.dart';
 
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
@@ -25,16 +26,11 @@ class _SplashScreenState extends State<SplashScreen>
 
   int _dotIndex = 0;
   Timer? _dotTimer;
-  Future<bool>? _updateCheck;
+  late Future<VersionCheck> _versionCheck;
 
   @override
   void initState() {
     super.initState();
-
-    // Check for an available app update after the first frame.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _updateCheck = UpdateService.check(context);
-    });
 
   
     _controller = AnimationController(
@@ -65,57 +61,37 @@ class _SplashScreenState extends State<SplashScreen>
     );
 
  
-    Future.delayed(const Duration(seconds: 2), _navigateUser);
+    // Version check runs during the splash animation, not after it.
+    _versionCheck = UpdateGuard.run(Navigator.of(context, rootNavigator: true));
+    Future.delayed(const Duration(milliseconds: 1400), _navigateUser);
   }
 
 Future<void> _navigateUser() async {
-  if (!mounted) return;
+    if (!mounted) return;
+    // Blocked (update required / maintenance): the guard already replaced this screen.
+    final check = await _versionCheck;
+    if (check.blocks || !mounted) return;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final auth = context.read<AuthProvider>();
 
-  // Let the version check finish before leaving the splash screen, so it
-  // cannot navigate over the force update screen.
-  if (_updateCheck != null && await _updateCheck!) return;
-  if (!mounted) return;
+    if (await AppSession.isFirstInstall()) {
+      await AppSession.setNotFirstInstall();
+      _go(const OnboardingScreen());
+      return; // no update prompt on the very first launch
+    }
 
-  final auth = Provider.of<AuthProvider>(context, listen: false);
-
-  // Load saved session
-  await auth.loadUserFromPrefs();
-
-  // First install
-  final isFirstInstall = await AppSession.isFirstInstall();
-  if (isFirstInstall) {
-    await AppSession.setNotFirstInstall();
-    _go(const OnboardingScreen());
-    return;
+    // The access token is refreshed automatically by the API client; we only
+    // need a stored session here.
+    _go(auth.isAuthenticated ? const HomeScreen() : const LoginScreen());
+    UpdateGuard.promptOptional(navigator, check);
   }
-
-  // Not logged in
-  if (!auth.isAuthenticated) {
-    _go(const LoginScreen());
-    return;
-  }
-
-
-  final isValid = await auth.checkAuthStatus();
-
-  if (!isValid) {
-   
-    await auth.logout(); // make sure this clears token + user
-
-    _go(const LoginScreen());
-    return;
-  }
-
-
-  _go(const HomeScreen());
-}
 
   void _go(Widget screen) {
     Navigator.pushReplacement(
       context,
       PageRouteBuilder(
-        pageBuilder: (_, __, ___) => screen,
-        transitionsBuilder: (_, animation, __, child) {
+        pageBuilder: (_, _, _) => screen,
+        transitionsBuilder: (_, animation, _, child) {
           return FadeTransition(
             opacity: animation,
             child: child,

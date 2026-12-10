@@ -1,696 +1,503 @@
-import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 
-import 'package:morehomesapp/models/property_model.dart';
-import 'package:morehomesapp/providers/auth_providers.dart';
-import 'package:morehomesapp/services/property_services.dart';
-import 'package:morehomesapp/theme/app_color.dart';
-
+import '../models/property_model.dart';
+import '../providers/property_provider.dart';
+import '../services/property_services.dart';
+import '../theme/app_color.dart';
+import '../utils/constants.dart';
+import '../utils/formatters.dart';
+import '../widget/app_image.dart';
+import '../widget/top_notification.dart';
 import 'map_picker.dart';
 
+/// Create a property, or edit one when [property] is given.
+/// Images are uploaded as multipart files (no base64).
 class UploadPropertyScreen extends StatefulWidget {
-  const UploadPropertyScreen({Key? key}) : super(key: key);
+  const UploadPropertyScreen({super.key, this.property});
+
+  final PropertyModel? property;
 
   @override
   State<UploadPropertyScreen> createState() => _UploadPropertyScreenState();
 }
 
+class _CostRow {
+  _CostRow({String name = '', String amount = ''})
+      : name = TextEditingController(text: name),
+        amount = TextEditingController(text: amount);
+
+  final TextEditingController name;
+  final TextEditingController amount;
+
+  void dispose() {
+    name.dispose();
+    amount.dispose();
+  }
+}
+
 class _UploadPropertyScreenState extends State<UploadPropertyScreen> {
-  final _formKey = GlobalKey<FormState>();
+  static const _maxImages = 10;
 
-  // Controllers
-  final _name = TextEditingController();
-  final _price = TextEditingController();
-  final _totalPrice = TextEditingController();
-  double _extraCost = 0.0;
-  double _finalTotalCost = 0.0;
+  final _form = GlobalKey<FormState>();
+  final _picker = ImagePicker();
 
-  final _description = TextEditingController();
-  final _address = TextEditingController();
+  late final PropertyModel? _editing = widget.property;
+  bool get _isEdit => _editing != null;
 
-  // Dropdowns
-  String _selectedType = 'House';
-  String _selectedCategory = 'Rent';
+  late final _name = TextEditingController(text: _editing?.name);
+  late final _price = TextEditingController(
+    text: _editing == null ? '' : Fmt.toDouble(_editing.price).toStringAsFixed(0),
+  );
+  late final _address = TextEditingController(text: _editing?.address);
+  late final _description = TextEditingController(text: _editing?.description);
 
-  // Map details
-  double? _lat;
-  double? _lng;
-  String? _region;
-  String? _district;
+  late String? _type = _editing?.type;
+  late String? _category = _editing?.category;
+  late String? _region = _editing?.region;
+  late String? _district = _editing?.district;
+  late double? _lat = double.tryParse(_editing?.latitude ?? '');
+  late double? _lng = double.tryParse(_editing?.longitude ?? '');
 
-  // ---------------- PROPERTY COSTS (RENT ONLY) ----------------
+  late final List<PropertyImage> _existing = [...?_editing?.gallery];
+  final List<File> _newImages = [];
 
-  // Available cost types
-  final List<String> _availableCosts = [
-    'Ulinzi',
-    'Maintenance',
-    'Cleaning',
-    'Other',
+  late final Set<String> _facilities = {...?_editing?.facilities};
+  List<String> _facilityOptions = PropertyOptions.facilities.keys.toList();
+
+  late final List<_CostRow> _costs = [
+    for (final c in _editing?.costs ?? const <PropertyCost>[])
+      _CostRow(name: c.name, amount: c.amount.toStringAsFixed(0)),
   ];
 
-  // Selected costs with amount
-  final Map<String, TextEditingController> _costControllers = {};
+  bool _saving = false;
 
+  int get _imageCount => _existing.length + _newImages.length;
 
+  @override
+  void initState() {
+    super.initState();
+    _loadFacilities();
+  }
 
-  // Types
-  final List<String> _types = [
-    'House',
-    'Apartment',
-    'Room',
-    'Land',
-    'Office',
-    'Construction',
-  ];
-
-  final List<String> _categories = ['Rent', 'Sale', 'Short Stay'];
-
-  // Facilities
-  final List<Map<String, dynamic>> _facilities = [
-    {'name': 'Parking', 'icon': Icons.local_parking},
-    {'name': 'Swimming Pool', 'icon': Icons.pool},
-    {'name': 'Garden', 'icon': Icons.park},
-    {'name': 'Security', 'icon': Icons.shield_outlined},
-    {'name': 'Gym', 'icon': Icons.fitness_center},
-    {'name': 'Internet', 'icon': Icons.wifi},
-    {'name': 'Air Conditioning', 'icon': Icons.ac_unit},
-    {'name': 'Furnished', 'icon': Icons.chair_outlined},
-  ];
-  final List<String> _selectedFacilities = [];
-
-  // Image handling
-  final ImagePicker _picker = ImagePicker();
-  final List<XFile> _selectedImages = [];
-  final int maxImages = 5;
-
-  bool _loading = false;
-
-  void calculateTotalCost() {
-    double extras = 0.0;
-
-    for (var controller in _costControllers.values) {
-      final value = double.tryParse(controller.text) ?? 0;
-      extras += value;
+  @override
+  void dispose() {
+    for (final c in [_name, _price, _address, _description]) {
+      c.dispose();
     }
-
-    final price = double.tryParse(_price.text) ?? 0;
-
-    setState(() {
-      _extraCost = extras;
-      _finalTotalCost = price + extras;
-    });
+    for (final c in _costs) {
+      c.dispose();
+    }
+    super.dispose();
   }
 
-  void toggleCost(String cost, bool selected) {
-    setState(() {
-      if (selected) {
-        _costControllers[cost] = TextEditingController();
-      } else {
-        _costControllers[cost]?.dispose();
-        _costControllers.remove(cost);
-        calculateTotalCost();
-      }
-    });
+  Future<void> _loadFacilities() async {
+    final server = await context.read<PropertyProvider>().fetchFacilities();
+    if (!mounted || server.isEmpty) return;
+    setState(() => _facilityOptions = {...server, ..._facilities}.toList());
   }
 
-  // ---------------- SELECT IMAGES ----------------
-
-  Future<void> pickFromGallery() async {
-    if (_selectedImages.length >= maxImages) {
-      showMessage("Maximum $maxImages images allowed.");
+  Future<void> _pickImages() async {
+    final remaining = _maxImages - _imageCount;
+    if (remaining <= 0) {
+      TopNotification.error(context, 'You can add up to $_maxImages photos');
       return;
     }
-
-    final images = await _picker.pickMultiImage(
-      imageQuality: 85,
-      maxWidth: 1200,
-    );
-
-    final remaining = maxImages - _selectedImages.length;
-    final addImages = images.length <= remaining
-        ? images
-        : images.sublist(0, remaining);
-
-    setState(() => _selectedImages.addAll(addImages));
+    // Resize on device: faster uploads and less data for the user.
+    final picked = await _picker.pickMultiImage(maxWidth: 1920, maxHeight: 1920, imageQuality: 80, limit: remaining);
+    if (picked.isEmpty) return;
+    setState(() => _newImages.addAll(picked.take(remaining).map((x) => File(x.path))));
   }
 
-  Future<void> takePhoto() async {
-    if (_selectedImages.length >= maxImages) {
-      showMessage("Maximum $maxImages images allowed.");
-      return;
-    }
-
-    final photo = await _picker.pickImage(
-      source: ImageSource.camera,
-      imageQuality: 85,
-    );
-
-    if (photo != null) {
-      setState(() => _selectedImages.add(photo));
-    }
-  }
-
-  void removeImage(XFile img) {
-    setState(() => _selectedImages.remove(img));
-  }
-
-  // ---------------- MAP PICKER ----------------
-  Future<void> openMap() async {
-    final result = await Navigator.push(
+  Future<void> _pickLocation() async {
+    final result = await Navigator.push<Map<String, dynamic>>(
       context,
       MaterialPageRoute(builder: (_) => const MapPickerScreen()),
     );
-
-    if (result != null) {
-      setState(() {
-        _lat = result['latitude'];
-        _lng = result['longitude'];
-        _region = result['region'];
-        _district = result['district'];
-        _address.text = result['address'];
-      });
-    }
-  }
-
-Future<void> uploadProperty() async {
-  if (_loading) return;
-  if (!_formKey.currentState!.validate()) return;
-
-  // ---------------- BASIC VALIDATIONS ----------------
-  if (_selectedImages.isEmpty) {
-    showMessage("Please add at least one image.");
-    return;
-  }
-
-  if (_lat == null || _lng == null) {
-    showMessage("Please select property location.");
-    return;
-  }
-
-  final auth = Provider.of<AuthProvider>(context, listen: false);
-  if (auth.accessToken == null) {
-    showMessage("Please login first.");
-    return;
-  }
-
-  // ---------------- RENT COST VALIDATION ----------------
-  if (_selectedCategory == 'Rent') {
-    for (var entry in _costControllers.entries) {
-      if (entry.value.text.trim().isEmpty) {
-        showMessage("Enter amount for ${entry.key}");
-        return;
-      }
-    }
-  }
-
-  setState(() => _loading = true);
-
-  try {
-    // ---------------- IMAGES TO BASE64 ----------------
-    final List<String> base64Imgs = [];
-    for (var img in _selectedImages) {
-      final bytes = await File(img.path).readAsBytes();
-      base64Imgs.add(base64Encode(bytes));
-    }
-
-    // ---------------- PROPERTY COSTS ----------------
-    final List<Map<String, String>> propertyCosts =
-        _selectedCategory == 'Rent'
-            ? _costControllers.entries.map((e) {
-                return {
-                  "name": e.key,
-                  "amount": e.value.text.trim(),
-                };
-              }).toList()
-            : [];
-
-    // ---------------- CALCULATE TOTAL COST ----------------
-    double extraCost = propertyCosts.fold(0.0, (sum, cost) {
-      return sum + (double.tryParse(cost['amount'] ?? '0') ?? 0);
+    if (result == null) return;
+    setState(() {
+      _lat = (result['latitude'] as num?)?.toDouble();
+      _lng = (result['longitude'] as num?)?.toDouble();
+      _region = (result['region'] ?? '').toString();
+      _district = (result['district'] ?? '').toString();
+      final address = (result['address'] ?? '').toString();
+      if (address.isNotEmpty) _address.text = address;
     });
-    final double totalCost = extraCost + (double.tryParse(_price.text.trim()) ?? 0);
+  }
 
-    // ---------------- BUILD PROPERTY MODEL ----------------
-    final property = PropertyModel(
-      uuid: "",
-      name: _name.text.trim(),
-      type: _selectedType,
-      address: _address.text.trim(),
-      price: _price.text.trim(),
-      totalPrice: _totalPrice.text.trim().isEmpty
-          ? _price.text.trim()
-          : _totalPrice.text.trim(),
-      maintenance: "1.00",
-      thumbnail: null,
-      isBooked: false,
-      description: _description.text.trim(),
-      latitude: _lat!.toStringAsFixed(6),
-      longitude: _lng!.toStringAsFixed(6),
-      region: _region ?? "",
-      district: _district ?? "",
-      category: _selectedCategory,
-      uploaderName: "",
-      uploaderPhone: "",
-      uploaderRole: "",
-      uploaderId: null,
-      uploaderImageUrl: null,
-      images: [],
-      base64Images: base64Imgs,
-      facilities: _selectedFacilities,
-      propertyCosts: propertyCosts,
-      totalCost: totalCost,
-      createdAt: DateTime.now(),
-    );
+  double get _total =>
+      Fmt.toDouble(_price.text) + _costs.fold<double>(0, (sum, c) => sum + Fmt.toDouble(c.amount.text));
 
-    // ---------------- PRINT FULL PAYLOAD ----------------
-    debugPrint(" PROPERTY PAYLOAD ");
-    debugPrint(jsonEncode(property.toJson(forUpload: true)));
-
-    // ---------------- API CALL ----------------
-    final success = await PropertyService.uploadProperty(
-      property.toJson(forUpload: true),
-      auth.accessToken!,
-    );
-
-    if (success) {
-      // ---------------- PRINT EXTRA COSTS ----------------
-      if (propertyCosts.isNotEmpty) {
-        debugPrint(" Extra Costs ");
-        for (var cost in propertyCosts) {
-          debugPrint("${cost['name']}: TZS ${cost['amount']}");
-        }
-      }
-
-      debugPrint("TOTAL COST ");
-      debugPrint("Total Cost: TZS ${totalCost.toStringAsFixed(0)}");
-
-      showMessage(
-        "Property uploaded successfully!",
-        color: AppColors.primary,
-      );
-      Navigator.pop(context);
-    } else {
-      showMessage("Upload failed. Try again.");
+  Future<void> _submit() async {
+    if (!_form.currentState!.validate()) {
+      TopNotification.error(context, 'Please fill in the highlighted fields');
+      return;
     }
-  } catch (e) {
-    showMessage("Error: $e");
-    debugPrint("Error during uploadProperty: $e");
-  }
+    if (_imageCount == 0) {
+      TopNotification.error(context, 'Add at least one photo');
+      return;
+    }
 
-  setState(() => _loading = false);
-}
-
-
-  // ---------------- IMAGE GRID ----------------
-  Widget buildImageGrid() {
-    return GridView.builder(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      itemCount: _selectedImages.length + 1,
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 3,
-        mainAxisSpacing: 8,
-        crossAxisSpacing: 8,
-      ),
-      itemBuilder: (_, i) {
-        if (i == _selectedImages.length) {
-          return GestureDetector(
-            onTap: pickFromGallery,
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Colors.grey.shade400),
-                color: Colors.grey.shade200,
-              ),
-              child: const Icon(Icons.add_photo_alternate_outlined, size: 30),
-            ),
-          );
-        }
-
-        final img = _selectedImages[i];
-        return Stack(
-          children: [
-            Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(12),
-                image: DecorationImage(
-                  image: FileImage(File(img.path)),
-                  fit: BoxFit.cover,
-                ),
-              ),
-            ),
-            Positioned(
-              right: 4,
-              top: 4,
-              child: InkWell(
-                onTap: () => removeImage(img),
-                child: Container(
-                  decoration: const BoxDecoration(
-                    color: Colors.black54,
-                    shape: BoxShape.circle,
-                  ),
-                  padding: const EdgeInsets.all(4),
-                  child: const Icon(Icons.close, color: Colors.white, size: 16),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
+    final form = PropertyForm(
+      name: _name.text,
+      type: _type!,
+      category: _category!,
+      price: Fmt.toDouble(_price.text).toStringAsFixed(2),
+      address: _address.text,
+      description: _description.text,
+      region: _region,
+      district: _district,
+      latitude: _lat,
+      longitude: _lng,
+      facilities: _facilities.toList(),
+      costs: _costs
+          .where((c) => c.name.text.trim().isNotEmpty)
+          .map((c) => PropertyCost(name: c.name.text.trim(), amount: Fmt.toDouble(c.amount.text)))
+          .toList(),
+      newImages: _newImages,
+      keepImageIds: _isEdit ? _existing.map((e) => e.id).whereType<int>().toList() : null,
     );
-  }
 
-  // ---------------- TOAST ----------------
-  void showMessage(String msg, {Color color = Colors.red}) {
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(msg), backgroundColor: color));
+    setState(() => _saving = true);
+    final provider = context.read<PropertyProvider>();
+    final result = _isEdit ? await provider.updateProperty(_editing!.uuid, form) : await provider.createProperty(form);
+    if (!mounted) return;
+    setState(() => _saving = false);
+
+    if (!result.success) {
+      final firstError = result.errors?.values.firstOrNull;
+      TopNotification.error(
+        context,
+        firstError is List && firstError.isNotEmpty ? firstError.first.toString() : result.message,
+      );
+      return;
+    }
+    TopNotification.success(context, _isEdit ? 'Property updated' : 'Your property is live!');
+    Navigator.pop(context, true);
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text("Upload Property"),
-        backgroundColor: AppColors.primary,
-        foregroundColor: Colors.white,
+      appBar: AppBar(title: Text(_isEdit ? 'Edit property' : 'List a property')),
+      body: Form(
+        key: _form,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 120),
+          children: [
+            _section('Photos', 'Add up to $_maxImages photos. The first one is the cover.'),
+            _photos(),
+            _section('Basics', null),
+            TextFormField(
+              controller: _name,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(labelText: 'Title', hintText: 'e.g. Modern 2 bedroom apartment'),
+              validator: (v) => (v ?? '').trim().isEmpty ? 'Title is required' : null,
+            ),
+            const SizedBox(height: 14),
+            const Text('Category', style: TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 8),
+            _choiceField(PropertyOptions.categories, _category, (v) => setState(() => _category = v), 'category'),
+            const SizedBox(height: 14),
+            const Text('Type', style: TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 8),
+            _choiceField(PropertyOptions.types, _type, (v) => setState(() => _type = v), 'type',
+                icons: PropertyOptions.typeIcons),
+            const SizedBox(height: 14),
+            TextFormField(
+              controller: _description,
+              minLines: 3,
+              maxLines: 8,
+              textCapitalization: TextCapitalization.sentences,
+              decoration: const InputDecoration(
+                labelText: 'Description',
+                hintText: 'Rooms, surroundings, rules...',
+                alignLabelWithHint: true,
+              ),
+            ),
+            _section('Location', null),
+            Card(
+              child: ListTile(
+                onTap: _pickLocation,
+                leading: const Icon(Icons.location_on_rounded, color: AppColors.primary),
+                title: Text(
+                  _lat == null ? 'Pick on map' : [_district, _region].where((e) => (e ?? '').isNotEmpty).join(', '),
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(_lat == null ? 'Helps tenants find you' : 'Tap to change'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextFormField(
+              controller: _address,
+              decoration: const InputDecoration(labelText: 'Address', prefixIcon: Icon(Icons.signpost_outlined)),
+              validator: (v) => (v ?? '').trim().isEmpty ? 'Address is required' : null,
+            ),
+            _section('Pricing', null),
+            TextFormField(
+              controller: _price,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: _category == 'Sale' ? 'Price' : 'Price${Fmt.period(_category ?? '')}',
+                prefixText: 'TZS ',
+              ),
+              validator: (v) => Fmt.toDouble(v) <= 0 ? 'Enter a price' : null,
+            ),
+            const SizedBox(height: 10),
+            ..._costs.asMap().entries.map((e) => _costRow(e.key, e.value)),
+            TextButton.icon(
+              onPressed: () => setState(() => _costs.add(_CostRow())),
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('Add other cost (service charge, deposit...)'),
+            ),
+            if (_costs.isNotEmpty)
+              Container(
+                margin: const EdgeInsets.only(top: 6),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(color: AppColors.primarySoft, borderRadius: BorderRadius.circular(14)),
+                child: Row(
+                  children: [
+                    const Text('Total', style: TextStyle(fontWeight: FontWeight.w700)),
+                    const Spacer(),
+                    Text(
+                      Fmt.money(_total),
+                      style: const TextStyle(fontWeight: FontWeight.w800, color: AppColors.primary),
+                    ),
+                  ],
+                ),
+              ),
+            _section('Facilities', null),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _facilityOptions.map((f) {
+                final selected = _facilities.contains(f);
+                return FilterChip(
+                  selected: selected,
+                  avatar: Icon(
+                    PropertyOptions.facilityIcon(f),
+                    size: 18,
+                    color: selected ? Colors.white : AppColors.textSecondary,
+                  ),
+                  showCheckmark: false,
+                  label: Text(f),
+                  labelStyle: TextStyle(color: selected ? Colors.white : AppColors.textPrimary),
+                  onSelected: (on) => setState(() => on ? _facilities.add(f) : _facilities.remove(f)),
+                );
+              }).toList(),
+            ),
+          ],
+        ),
       ),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(18),
-          child: Form(
-            key: _formKey,
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+          child: FilledButton(
+            onPressed: _saving ? null : _submit,
+            child: _saving
+                ? const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
+                      ),
+                      SizedBox(width: 12),
+                      Text('Uploading...'),
+                    ],
+                  )
+                : Text(_isEdit ? 'Save changes' : 'Publish property'),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _section(String title, String? subtitle) => Padding(
+        padding: const EdgeInsets.only(top: 24, bottom: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: Theme.of(context).textTheme.titleMedium),
+            if (subtitle != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(subtitle, style: const TextStyle(color: AppColors.textSecondary, fontSize: 13)),
+              ),
+          ],
+        ),
+      );
+
+  Widget _choiceField(
+    List<String> options,
+    String? value,
+    ValueChanged<String> onChanged,
+    String name, {
+    Map<String, IconData> icons = const {},
+  }) {
+    return FormField<String>(
+      initialValue: value,
+      validator: (_) => value == null ? 'Choose a $name' : null,
+      builder: (state) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: options.map((o) {
+              final selected = o == value;
+              return ChoiceChip(
+                selected: selected,
+                showCheckmark: false,
+                avatar: icons[o] == null
+                    ? null
+                    : Icon(icons[o], size: 18, color: selected ? Colors.white : AppColors.textSecondary),
+                label: Text(o),
+                labelStyle: TextStyle(color: selected ? Colors.white : AppColors.textPrimary),
+                onSelected: (_) {
+                  onChanged(o);
+                  state.didChange(o);
+                },
+              );
+            }).toList(),
+          ),
+          if (state.hasError)
+            Padding(
+              padding: const EdgeInsets.only(top: 6, left: 4),
+              child: Text(state.errorText!, style: const TextStyle(color: AppColors.danger, fontSize: 12)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _photos() {
+    final tiles = <Widget>[
+      for (var i = 0; i < _existing.length; i++)
+        _PhotoTile(
+          cover: i == 0,
+          onRemove: () => setState(() => _existing.removeAt(i)),
+          child: AppImage(_existing[i].url),
+        ),
+      for (var i = 0; i < _newImages.length; i++)
+        _PhotoTile(
+          cover: _existing.isEmpty && i == 0,
+          onRemove: () => setState(() => _newImages.removeAt(i)),
+          child: Image.file(_newImages[i], fit: BoxFit.cover, cacheWidth: 300),
+        ),
+      if (_imageCount < _maxImages)
+        InkWell(
+          onTap: _pickImages,
+          borderRadius: BorderRadius.circular(16),
+          child: Container(
+            decoration: BoxDecoration(
+              color: AppColors.primarySoft,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: AppColors.primary.withValues(alpha: .3)),
+            ),
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                // ---------------- Section: Images ----------------
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text(
-                      "Property Images",
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    Row(
-                      children: [
-                        IconButton(
-                          onPressed: takePhoto,
-                          icon: const Icon(Icons.photo_camera_outlined),
-                        ),
-                        IconButton(
-                          onPressed: pickFromGallery,
-                          icon: const Icon(Icons.photo_library_outlined),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-                buildImageGrid(),
-                const SizedBox(height: 20),
-
-                // ---------------- Name ----------------
-                TextFormField(
-                  controller: _name,
-                  decoration: const InputDecoration(
-                    labelText: "Property Name",
-                    border: OutlineInputBorder(),
-                  ),
-                  validator: (v) => v!.isEmpty ? "Enter property name" : null,
-                ),
-                const SizedBox(height: 16),
-
-                // ---------------- Dropdowns ----------------
-                Row(
-                  children: [
-                    Expanded(
-                      child: DropdownButtonFormField(
-                        value: _selectedType,
-                        items: _types
-                            .map(
-                              (e) => DropdownMenuItem(value: e, child: Text(e)),
-                            )
-                            .toList(),
-                        onChanged: (v) => setState(() => _selectedType = v!),
-                        decoration: const InputDecoration(
-                          labelText: "Type",
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: DropdownButtonFormField(
-                        value: _selectedCategory,
-                        items: _categories
-                            .map(
-                              (e) => DropdownMenuItem(value: e, child: Text(e)),
-                            )
-                            .toList(),
-                        onChanged: (v) =>
-                            setState(() => _selectedCategory = v!),
-                        decoration: const InputDecoration(
-                          labelText: "Category",
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-
-                // ---------------- Prices ----------------
-                TextFormField(
-                  controller: _price,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: "Price",
-                    border: OutlineInputBorder(),
-                  ),
-                  validator: (v) => v!.isEmpty ? "Enter price" : null,
-                  onChanged: (_) => calculateTotalCost(),
-                ),
-
-                // const SizedBox(height: 16),
-
-                // TextFormField(
-                //   controller: _totalPrice,
-                //   keyboardType: TextInputType.number,
-                //   decoration: const InputDecoration(
-                //     labelText: "Total Price (Optional)",
-                //     border: OutlineInputBorder(),
-                //   ),
-                // ),
-                const SizedBox(height: 20),
-
-                // ---------------- Location ----------------
-                const Text(
-                  "Location",
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 10),
-
-                GestureDetector(
-                  onTap: openMap,
-                  child: Container(
-                    height: 150,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Colors.grey.shade400),
-                      color: Colors.grey.shade200,
-                    ),
-                    child: const Center(
-                      child: Icon(Icons.map, size: 40, color: Colors.grey),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-
-                TextFormField(
-                  controller: _address,
-                  readOnly: true,
-                  decoration: const InputDecoration(
-                    labelText: "Address",
-                    border: OutlineInputBorder(),
-                  ),
-                  validator: (v) => v!.isEmpty ? "Pick location first" : null,
-                ),
-                const SizedBox(height: 20),
-
-                // ---------------- Description ----------------
-                TextFormField(
-                  controller: _description,
-                  maxLines: 4,
-                  decoration: const InputDecoration(
-                    labelText: "Description",
-                    border: OutlineInputBorder(),
-                  ),
-                  validator: (v) => v!.isEmpty ? "Enter description" : null,
-                ),
-                const SizedBox(height: 20),
-
-                // ---------------- PROPERTY COSTS (RENT ONLY) ----------------
-                if (_selectedCategory == 'Rent') ...[
-                  const Text(
-                    "Property Costs",
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 10),
-
-                  Wrap(
-                    spacing: 10,
-                    children: _availableCosts.map((cost) {
-                      final selected = _costControllers.containsKey(cost);
-                      return FilterChip(
-                        label: Text(cost),
-                        selected: selected,
-                        selectedColor: AppColors.primary,
-                        labelStyle: TextStyle(
-                          color: selected ? Colors.white : Colors.black,
-                        ),
-                        onSelected: (value) => toggleCost(cost, value),
-                      );
-                    }).toList(),
-                  ),
-
-                  const SizedBox(height: 12),
-
-                  // Amount inputs
-                  Column(
-                    children: _costControllers.entries.map((entry) {
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: TextFormField(
-                          controller: entry.value,
-                          keyboardType: TextInputType.number,
-                          decoration: InputDecoration(
-                            labelText: "${entry.key} Amount",
-                            border: const OutlineInputBorder(),
-                          ),
-                          onChanged: (_) => calculateTotalCost(),
-                        ),
-                      );
-                    }).toList(),
-                  ),
-
-                  const SizedBox(height: 10),
-
-                  // Total Cost Display
-                  // ---------------- COST SUMMARY ----------------
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(8),
-                      color: Colors.grey.shade100,
-                      border: Border.all(color: Colors.grey.shade400),
-                    ),
-                    child: Column(
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text("Extra Costs"),
-                            Text(
-                              "TZS ${_extraCost.toStringAsFixed(0)}",
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text(
-                              "FINAL TOTAL",
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                            Text(
-                              "TZS ${_finalTotalCost.toStringAsFixed(0)}",
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color: AppColors.primary,
-                                fontSize: 16,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 20),
-                ],
-
-                // ---------------- Facilities ----------------
-                const Text(
-                  "Facilities",
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 10),
-
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: _facilities.map((f) {
-                    final selected = _selectedFacilities.contains(f['name']);
-                    return FilterChip(
-                      label: Text(f['name']),
-                      avatar: Icon(
-                        f['icon'],
-                        size: 18,
-                        color: selected ? Colors.white : Colors.grey,
-                      ),
-                      selected: selected,
-                      selectedColor: AppColors.primary,
-                      labelStyle: TextStyle(
-                        color: selected ? Colors.white : Colors.black87,
-                      ),
-                      onSelected: (value) {
-                        setState(() {
-                          if (value) {
-                            _selectedFacilities.add(f['name']);
-                          } else {
-                            _selectedFacilities.remove(f['name']);
-                          }
-                        });
-                      },
-                    );
-                  }).toList(),
-                ),
-
-                const SizedBox(height: 30),
-
-                // ---------------- Submit ----------------
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton(
-                    onPressed: _loading ? null : uploadProperty,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppColors.primary,
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    child: _loading
-                        ? const CircularProgressIndicator(color: Colors.white)
-                        : const Text(
-                            "Upload Property",
-                            style: TextStyle(fontSize: 16, color: Colors.white),
-                          ),
-                  ),
+                const Icon(Icons.add_a_photo_outlined, color: AppColors.primary),
+                const SizedBox(height: 6),
+                Text(
+                  '$_imageCount/$_maxImages',
+                  style: const TextStyle(color: AppColors.primary, fontWeight: FontWeight.w600),
                 ),
               ],
             ),
           ),
         ),
+    ];
+    return GridView.count(
+      crossAxisCount: 3,
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      mainAxisSpacing: 10,
+      crossAxisSpacing: 10,
+      children: tiles,
+    );
+  }
+
+  Widget _costRow(int index, _CostRow row) => Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Row(
+          children: [
+            Expanded(
+              flex: 3,
+              child: TextFormField(
+                controller: row.name,
+                textCapitalization: TextCapitalization.sentences,
+                decoration: const InputDecoration(labelText: 'Cost name'),
+                validator: (v) => (v ?? '').trim().isEmpty && row.amount.text.isNotEmpty ? 'Name it' : null,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              flex: 2,
+              child: TextFormField(
+                controller: row.amount,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(labelText: 'Amount'),
+              ),
+            ),
+            IconButton(
+              onPressed: () => setState(() => _costs.removeAt(index).dispose()),
+              icon: const Icon(Icons.remove_circle_outline_rounded, color: AppColors.danger),
+            ),
+          ],
+        ),
+      );
+}
+
+class _PhotoTile extends StatelessWidget {
+  const _PhotoTile({required this.child, required this.onRemove, this.cover = false});
+
+  final Widget child;
+  final VoidCallback onRemove;
+  final bool cover;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          child,
+          if (cover)
+            Positioned(
+              left: 6,
+              bottom: 6,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(10)),
+                child: const Text('Cover', style: TextStyle(color: Colors.white, fontSize: 11)),
+              ),
+            ),
+          Positioned(
+            right: 4,
+            top: 4,
+            child: GestureDetector(
+              onTap: onRemove,
+              child: Container(
+                padding: const EdgeInsets.all(4),
+                decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
+                child: const Icon(Icons.close_rounded, color: Colors.white, size: 16),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
